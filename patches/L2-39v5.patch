@@ -1,0 +1,21 @@
+diff --git a/driver/umd/d3d12/engine-ddi/descriptors.cpp b/driver/umd/d3d12/engine-ddi/descriptors.cpp
+index 46a499bc..bab67724 100644
+--- a/driver/umd/d3d12/engine-ddi/descriptors.cpp
++++ b/driver/umd/d3d12/engine-ddi/descriptors.cpp
+@@ -41,6 +41,7 @@ HRESULT APIENTRY create_heap(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_D
+     if (args->Type >= D3D12DDI_DESCRIPTOR_HEAP_TYPE_NUM_TYPES || !args->NumDescriptors || args->NodeMask > 1 ||
+         (args->Flags & ~(D3D12DDI_DESCRIPTOR_HEAP_FLAG_CPU_VISIBLE | D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)))
+         return E_INVALIDARG;
++    if (c->lost()) return kDriverDeviceRemoved;
+     D3D12_DESCRIPTOR_HEAP_DESC desc{};
+     desc.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(args->Type);
+     desc.NumDescriptors = args->NumDescriptors;
+@@ -67,7 +68,7 @@ HRESULT APIENTRY create_heap(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_D
+     } else {
+         hr = c->device->CreateDescriptorHeap(&desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&heap));
+     }
+-    if (FAILED(hr)) return hr;
++    if (FAILED(hr)) return c->lost() ? kDriverDeviceRemoved : hr;
+     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+     if (shader_visible) gpu = heap->GetGPUDescriptorHandleForHeapStart();
+     auto* r = new (h.pDrvPrivate) DescriptorHeapRecord{{Tag::DescriptorHeap, 0, heap, c}, desc.Type, desc.NumDescriptors,
