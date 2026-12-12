@@ -49,7 +49,7 @@ function Install-Bd253File([string]$Source, [string]$Target, [string]$BackupRoot
         }
         throw "Installation failed. Previous DLL is intact/restored. Backup: $folder. Error: $installError"
     }
-    Write-Host 'BD-253 x86 D3D12 UMD installed.'
+    Write-Host '39v5 L2 x86 D3D12 UMD installed.'
     Write-Host "Target: $Target"
     Write-Host "Previous DLL backup: $folder"
     Write-Host "Previous SHA256: $targetHash"
@@ -106,8 +106,13 @@ $target = $found[0].Target
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw "Registered D3D12 UMD does not exist: $target" }
 $desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
 if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)) { throw 'Desktop folder is unavailable. Driver was not changed.' }
-$backupRoot = Join-Path $desktop 'BC250-driver-backups'
+$backupRoot = Join-Path $desktop 'BC250-39v5-UMD-backups'
+$stock = 'ad1e71c9ebd67e9e66551cb23af69ea3a9cabde906f77da65e199f775aa14efa'
+$expectedHash = '1a5442a5531c473454e7ad1c5f00c255d06b294c1bc29e20ee573e43ee93377a'
+$liveHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
 if ($Rollback) {
+    if ($liveHash -eq $stock) { Write-Host 'Stock 39v5 already present.'; exit 0 }
+    if ($liveHash -ne $expectedHash) { throw 'Unknown driver version. No rollback attempted.' }
     if (-not $BackupDirectory) {
         $records = @(Get-ChildItem -LiteralPath $backupRoot -Filter backup.json -Recurse -File -ErrorAction SilentlyContinue |
             Where-Object { (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).Target -eq $target } |
@@ -115,14 +120,30 @@ if ($Rollback) {
         if ($records.Count -eq 0) { throw "No external backup found. Specify -BackupDirectory or use the installer that made the old backup." }
         $BackupDirectory = $records[0].DirectoryName
     }
+    $original = Join-Path $BackupDirectory (Split-Path -Leaf $target)
+    if ((Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash -ne $stock) { throw 'Not the original 39v5 backup.' }
     Restore-Bd253File $target $BackupDirectory
     exit 0
 }
 if ($BackupDirectory) { throw '-BackupDirectory is used only with -Rollback.' }
 $source = Join-Path $PSScriptRoot 'amdgpu_wddm_d3d12.dll'
 if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Built x86 DLL missing: $source" }
-$expectedHash = '6aaafba4d026b4fce8df9946221847df806da4e06f107ec46fcf14cffb25e282'
-if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $expectedHash) { throw 'DLL does not match the verified ALLOCDIAG v2 build. Driver was not changed.' }
+if ($liveHash -eq $expectedHash) { Write-Host 'Already installed.'; exit 0 }
+if ($liveHash -ne $stock) { throw 'Expected the exact stock 39v5 x86 UMD. No change.' }
+$dir = Split-Path -Parent $target
+$peers = @{
+ 'amdgpu_wddm_vkd3d32.dll'='5883058b3f7b12f2d2f643a7526b52524467121d8d82cc8c6e9a35e1a78389b8'
+ 'amdgpu_wddm_radv_d3d1232.dll'='c2c5abba8b90bc133c8573b27ee2ea4c858621644f30968339e89ca7d48dcfb1'
+ '..\..\d3d12\amdgpu_wddm_d3d12.dll'='72ddbb227f0273bbb8c2952faacf4b290f41381537979fb0c72f71193428aa74'
+}
+foreach ($item in $peers.GetEnumerator()) {
+    if ((Get-FileHash -LiteralPath (Join-Path $dir $item.Key) -Algorithm SHA256).Hash -ne $item.Value) {
+        throw "Unexpected 39v5 dependency $($item.Key). No change."
+    }
+}
+Write-Warning 'Unsigned lab DLL. Changes a catalogued driver file for all x86 D3D12 apps. Windows can reject it. The 65536 fix works separately.'
+if ((Read-Host 'Enter TEST to install the experimental UMD') -cne 'TEST') { throw 'Cancelled. No change.' }
+if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $expectedHash) { throw 'DLL does not match the 39v5 L2 x86 candidate. Driver was not changed.' }
 $stream = [IO.File]::OpenRead($source)
 $reader = [IO.BinaryReader]::new($stream)
 try {

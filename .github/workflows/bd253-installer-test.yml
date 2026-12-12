@@ -1,8 +1,8 @@
-name: BD-253 protected-file installer tests
+name: Package L2 39v5 tested x86 candidate
 on:
   push:
     branches:
-      - diagnostics/l2-allocation-stage-20261114
+      - port/l2-39v5
     paths:
       - tools/install-bd253-test-umd.ps1
       - tools/test-bd253-installer.ps1
@@ -20,25 +20,31 @@ jobs:
       - name: Verify protected-file copy and rollback in Windows PowerShell 5.1
         shell: powershell
         run: .\tools\test-bd253-installer.ps1
-      - name: Download verified x86 DLL
+      - name: Fetch x86 candidate
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 43640708853
-          name: nagi-tester37-allocdiag-v2-umd-x86-43640708853-8aebed3248982eed2951e529c84dfda53bd268f0
+          run-id: 49037621413
+          name: L2-39v5-x86
           path: built
-      - name: Package installer with hash-pinned DLL
+      - name: Match installer, create manifest
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $dll = 'built\amdgpu_wddm_d3d12.dll'
-          if ((Get-FileHash $dll -Algorithm SHA256).Hash -ne '6aaafba4d026b4fce8df9946221847df806da4e06f107ec46fcf14cffb25e282') { throw 'Wrong DLL' }
-          New-Item -ItemType Directory package | Out-Null
-          Copy-Item $dll package\
-          Copy-Item tools\install-bd253-test-umd.ps1 package\
-          Copy-Item patches\BC250_ALLOCATION_DIAG_V2.patch package\
+          $sha = (Get-FileHash $dll -Algorithm SHA256).Hash
+          if ($sha -ne '1a5442a5531c473454e7ad1c5f00c255d06b294c1bc29e20ee573e43ee93377a') { throw 'Unexpected build' }
+          if ((Get-Content tools\install-bd253-test-umd.ps1 -Raw) -notmatch $sha) { throw 'Installer hash mismatch' }
+          New-Item -ItemType Directory package\tools | Out-Null
+          Copy-Item $dll,tools\*.ps1,tools\test-descriptor-port.py package\tools
+          Copy-Item INSTALL.cmd,ROLLBACK.cmd,OPTIONAL-UMD.cmd,RESTORE-UMD.cmd,README.md,docs,CHANGELOG.md,patches,upstream-39v5 package -Recurse
+          Set-Location package
+          $lines = Get-ChildItem -Recurse -File | ForEach-Object {
+            (Get-FileHash $_.FullName -Algorithm SHA256).Hash + '  ' + $_.FullName.Substring($pwd.Path.Length+1)
+          }
+          $lines | Set-Content -Encoding Ascii SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: BC250-allocdiag-v2-install
-          path: package/*
+          name: NAGI-39v5-L2-Patch
+          path: package/
           if-no-files-found: error
