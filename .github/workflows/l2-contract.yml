@@ -1,0 +1,24 @@
+name: L2 native surface tests
+on:
+  push:
+    branches: [port/l2-39v5]
+    paths: [.github/workflows/l2-contract.yml]
+permissions:
+  contents: read
+jobs:
+  surfaces:
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        arch: [x86, x64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: D-Ogi/amdgpu-wddm
+          ref: 06ed42694ed640df2e4ab6edec6438e5b79edc15
+          persist-credentials: false
+      - shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }} || exit /b 1
+          cl /EHsc /std:c++17 driver\contract\test\shared-surface-test.cpp || exit /b 1
+          shared-surface-test.exe

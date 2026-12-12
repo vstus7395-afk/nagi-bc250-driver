@@ -1,0 +1,327 @@
+diff --git a/driver/umd/d3d12/engine-ddi/commands.cpp b/driver/umd/d3d12/engine-ddi/commands.cpp
+--- a/driver/umd/d3d12/engine-ddi/commands.cpp
++++ b/driver/umd/d3d12/engine-ddi/commands.cpp
+@@ -198,76 +198,104 @@
+ // from the Close. The engine Close reaches the list's allocator, so the pool keeps where the entry ends (closing) for
+ // its reset and for a Reset into it. Made here (policy off, a thread without a ring), the Close reports its own
+ // failure, and a list whose Close failed stays what it was.
+-void APIENTRY close_list(D3D12DDI_HCOMMANDLIST h) {
+-    CommandListRecord* l = list_of(h, "CloseCommandList");
+-    if (!l) return;
+-    const HRESULT earlier = l->close_hr.load(std::memory_order_relaxed);
+-    if (FAILED(earlier)) return l->h.device->report_list(l->rt, earlier);
+-    record(l, [hr = &l->close_hr](ID3D12GraphicsCommandList* e) noexcept {
+-        const HRESULT result = e->Close();
+-        if (FAILED(result)) hr->store(result, std::memory_order_relaxed);
+-    });
+-    // With the policy off, a tail left from before it was turned off names nothing (the teardown replayed it).
+-    Replay* replay = l->h.device->replay;
+-    const uint64_t tail = replay ? l->replay_tail.load(std::memory_order_relaxed) : 0;
+-    const HRESULT hr = l->close_hr.load(std::memory_order_relaxed);
+-    if (FAILED(hr)) {
+-        l->h.device->report_list(l->rt, hr);
+-        if (!tail) return;
+-    }
+-    l->recording = false;
+-    if (tail) {
+-        // The list is complete: its worker need not wait for a later publish to replay it.
+-        wake_for(replay, tail);
+-        if (auto* p = l->pool ? record_of<CommandPoolRecord>(l->pool, Tag::CommandPool, l->h.device) : nullptr)
+-            p->closing[(tail >> 56) - 1].store(tail & kReplayPositionMask, std::memory_order_relaxed);
+-    }
+-    if (l->pool) leave_pool(l);
+-}
+-
+-void APIENTRY reset_list(D3D12DDI_HCOMMANDLIST h, const D3D12DDIARG_RESETCOMMANDLIST_0040* args) {
+-    CommandListRecord* l = list_of(h, "ResetCommandList");
+-    if (!l) return;
+-    const HRESULT closed = drain_list(l, Drain::Reset);
+-    // D3D12 Close failures permanently invalidate that list (CPUEfficiency, Runtime Validation for Reset).
+-    // A successful Close still permits the normal Reset below; this is not a device-wide latch.
+-    if (FAILED(closed)) return l->h.device->report_list(l->rt, closed);
+-    DeviceContext* c = l->h.device;
+-    auto* r = args ? record_of<CommandRecorderRecord>(args->hDrvCommandRecorder.pDrvPrivate, Tag::CommandRecorder, c)
+-                   : nullptr;
+-    // The pool may have been destroyed since it became the target: its record is poisoned then.
+-    CommandPoolRecord* p = r ? record_of<CommandPoolRecord>(r->pool, Tag::CommandPool, c) : nullptr;
+-    if (!p) {
+-        c->report_list(l->rt, E_INVALIDARG);
+-        return;
+-    }
+-    drain_closes(c, p->closing);                // another list's pending Close still reaches the allocator
+-    ID3D12CommandAllocator*& a = p->allocators[l->type];
+-    if (!a) {
+-        HRESULT hr = c->device->CreateCommandAllocator(l->type, __uuidof(ID3D12CommandAllocator),
+-                                                       reinterpret_cast<void**>(&a));
+-        if (FAILED(hr)) {
+-            a = nullptr;
+-            c->report_list(l->rt, hr);
+-            return;
+-        }
+-    }
+-    HRESULT hr = l->list()->Reset(a, nullptr);
+-    if (FAILED(hr)) {
+-        c->report_list(l->rt, hr);
+-        return;
+-    }
+-    if (l->pool) leave_pool(l);                 // a Reset without a Close: the list leaves its earlier pool
+-    l->root_signatures[0] = l->root_signatures[1] = nullptr;   // the engine's Reset unbound them
+-    // BD-133: the engine's Reset dropped the list's commands, a Present copy among them, so the list carries no ticket
+-    // any more. A ticket that was never executed removes the device here (present-copy-sync.h, rule D). A Reset that
+-    // failed above keeps the ticket: the old commands are still there.
+-    l->present_copy.release();
+-    l->recording = true;
+-    l->pool = p;
+-    p->open_lists.fetch_add(1, std::memory_order_release);
+-}
+-
++void APIENTRY close_list(D3D12DDI_HCOMMANDLIST h) {
++    CommandListRecord* l = list_of(h, "CloseCommandList");
++    if (!l) return;
++    if (!l->recording)
++        log_hangdiag("close_without_recording list=%p tid=%lu ms=%llu",
++                 static_cast<void*>(l), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
++    const HRESULT earlier = l->close_hr.load(std::memory_order_relaxed);
++    if (FAILED(earlier)) {
++        log_hangdiag("close_previous_failure list=%p hr=%08lx tid=%lu ms=%llu",
++                 static_cast<void*>(l), static_cast<unsigned long>(earlier), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
++        return l->h.device->report_list(l->rt, earlier);
++    }
++    record(l, [hr = &l->close_hr, l](ID3D12GraphicsCommandList* e) noexcept {
++        const HRESULT result = e->Close();
++        if (FAILED(result)) {
++            log_hangdiag("engine_close_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                     static_cast<void*>(l), static_cast<unsigned long>(result), GetCurrentThreadId(),
++                     static_cast<unsigned long long>(GetTickCount64()));
++            hr->store(result, std::memory_order_relaxed);
++        }
++    });
++    // With the policy off, a tail left from before it was turned off names nothing (the teardown replayed it).
++    Replay* replay = l->h.device->replay;
++    const uint64_t tail = replay ? l->replay_tail.load(std::memory_order_relaxed) : 0;
++    const HRESULT hr = l->close_hr.load(std::memory_order_relaxed);
++    if (FAILED(hr)) {
++        l->h.device->report_list(l->rt, hr);
++        if (!tail) return;
++    }
++    l->recording = false;
++    if (tail) {
++        // The list is complete: its worker need not wait for a later publish to replay it.
++        wake_for(replay, tail);
++        if (auto* p = l->pool ? record_of<CommandPoolRecord>(l->pool, Tag::CommandPool, l->h.device) : nullptr)
++            p->closing[(tail >> 56) - 1].store(tail & kReplayPositionMask, std::memory_order_relaxed);
++    }
++    if (l->pool) leave_pool(l);
++}
++
++void APIENTRY reset_list(D3D12DDI_HCOMMANDLIST h, const D3D12DDIARG_RESETCOMMANDLIST_0040* args) {
++    CommandListRecord* l = list_of(h, "ResetCommandList");
++    if (!l) return;
++    const HRESULT closed = drain_list(l, Drain::Reset);
++    // D3D12 Close failures permanently invalidate that list (CPUEfficiency, Runtime Validation for Reset).
++    // A successful Close still permits the normal Reset below; this is not a device-wide latch.
++    if (FAILED(closed)) {
++        log_hangdiag("reset_previous_close_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                 static_cast<void*>(l), static_cast<unsigned long>(closed), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
++        return l->h.device->report_list(l->rt, closed);
++    }
++    DeviceContext* c = l->h.device;
++    auto* r = args ? record_of<CommandRecorderRecord>(args->hDrvCommandRecorder.pDrvPrivate, Tag::CommandRecorder, c)
++                   : nullptr;
++    // The pool may have been destroyed since it became the target: its record is poisoned then.
++    CommandPoolRecord* p = r ? record_of<CommandPoolRecord>(r->pool, Tag::CommandPool, c) : nullptr;
++    if (!p) {
++        log_hangdiag("reset_missing_pool list=%p tid=%lu ms=%llu",
++                 static_cast<void*>(l), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
++        c->report_list(l->rt, E_INVALIDARG);
++        return;
++    }
++    drain_closes(c, p->closing);                // another list's pending Close still reaches the allocator
++    ID3D12CommandAllocator*& a = p->allocators[l->type];
++    if (!a) {
++        HRESULT hr = c->device->CreateCommandAllocator(l->type, __uuidof(ID3D12CommandAllocator),
++                                                       reinterpret_cast<void**>(&a));
++        if (FAILED(hr)) {
++            log_hangdiag("reset_allocator_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                     static_cast<void*>(l), static_cast<unsigned long>(hr), GetCurrentThreadId(),
++                     static_cast<unsigned long long>(GetTickCount64()));
++            a = nullptr;
++            c->report_list(l->rt, hr);
++            return;
++        }
++    }
++    HRESULT hr = l->list()->Reset(a, nullptr);
++    if (FAILED(hr)) {
++        log_hangdiag("engine_reset_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                 static_cast<void*>(l), static_cast<unsigned long>(hr), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
++        c->report_list(l->rt, hr);
++        return;
++    }
++    if (l->pool) leave_pool(l);                 // a Reset without a Close: the list leaves its earlier pool
++    l->root_signatures[0] = l->root_signatures[1] = nullptr;   // the engine's Reset unbound them
++    // BD-133: the engine's Reset dropped the list's commands, a Present copy among them, so the list carries no ticket
++    // any more. A ticket that was never executed removes the device here (present-copy-sync.h, rule D). A Reset that
++    // failed above keeps the ticket: the old commands are still there.
++    l->present_copy.release();
++    l->recording = true;
++    l->pool = p;
++    p->open_lists.fetch_add(1, std::memory_order_release);
++}
++
+ // ---- List state the runtime sets on every list ---------------------------------------------------------------------
+ // The runtime writes default state into a list it has reset. SetPredication was seen there; the others are
+ // answered ahead of need. Each forwards to the engine list, which owns the feature check. Forwarding is
+diff --git a/driver/umd/d3d12/engine-ddi/context.cpp b/driver/umd/d3d12/engine-ddi/context.cpp
+--- a/driver/umd/d3d12/engine-ddi/context.cpp
++++ b/driver/umd/d3d12/engine-ddi/context.cpp
+@@ -33,7 +33,9 @@
+ // debugger record a declined object without a trace build. A refused create is survivable since BD-075, so an
+ // application may now probe by creating and tolerating the failure in a loop; each line costs a
+ // raised-and-swallowed exception and the DBWIN mutex, so the lines are bounded like log_line's.
+-std::atomic<int> refusal_budget{4096};
++std::atomic<int> refusal_budget{4096};
++// Independent failure-only diagnostic quota; never shared with common shared-surface refusals.
++std::atomic<unsigned> hangdiag_events{0};
+ #ifdef AMDGPU_WDDM_ENGINE_DDI_HARNESS
+ std::atomic<LogObserver> log_observer{nullptr};
+ std::atomic<void*> log_observer_user{nullptr};
+@@ -72,7 +74,31 @@
+     OutputDebugStringA(line);
+ }
+ 
+-// ---- Release sequence ------------------------------------------------------------------------------------------
++// Diagnostics compiled into the release UMD: the usual log_line debugger sink
++// is deliberately disabled outside lab flavour. Emit only bounded rare events.
++void log_hangdiag(const char* format, ...) noexcept {
++    const unsigned index = hangdiag_events.fetch_add(1, std::memory_order_relaxed);
++    if (index >= 512) {
++        if (index == 512)
++            OutputDebugStringA("amdgpu_wddm_d3d12 BC250-HANGDIAG further events suppressed (512 per process)\n");
++        return;
++    }
++    char text[384]{};
++    va_list args;
++    va_start(args, format);
++    std::vsnprintf(text, sizeof(text), format, args);
++    va_end(args);
++    LARGE_INTEGER now{};
++    QueryPerformanceCounter(&now);
++    char line[576]{};
++    std::snprintf(line, sizeof(line), "amdgpu_wddm_d3d12 BC250-HANGDIAG pid=%lu tid=%lu qpc=%lld %s\n",
++                  static_cast<unsigned long>(GetCurrentProcessId()),
++                  static_cast<unsigned long>(GetCurrentThreadId()),
++                  static_cast<long long>(now.QuadPart), text);
++    OutputDebugStringA(line);
++}
++
++// ---- Release sequence ------------------------------------------------------------------------------------------
+ void ReleaseQueue::add(PendingRelease* node) noexcept {
+     node->next = head_;
+     head_ = node;
+@@ -517,8 +543,9 @@
+         return E_INVALIDARG;
+     if (!hooks_valid(info->hooks, info->memory_mode)) return E_INVALIDARG;
+ 
+-    auto* c = make_new<DeviceContext>();
+-    if (!c) return E_OUTOFMEMORY;
++    auto* c = make_new<DeviceContext>();
++    if (!c) return E_OUTOFMEMORY;
++    log_hangdiag("channel_ready engine_abi=0x%x", static_cast<unsigned>(f.AbiVersion));
+     c->device = info->engine_device;
+     c->device->AddRef();
+     HRESULT hr = c->device->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&c->device4));
+diff --git a/driver/umd/d3d12/engine-ddi/descriptors.cpp b/driver/umd/d3d12/engine-ddi/descriptors.cpp
+--- a/driver/umd/d3d12/engine-ddi/descriptors.cpp
++++ b/driver/umd/d3d12/engine-ddi/descriptors.cpp
+@@ -30,6 +30,16 @@
+               "sampler address modes");
+ 
+ namespace {
++// A counter of *live DDI objects*, not Vulkan resident bytes. Deliberately diagnostic only.
++std::atomic<uint64_t> large_heaps_created{0};
++std::atomic<uint64_t> large_heaps_destroyed{0};
++std::atomic<uint64_t> large_heaps_live{0};
++std::atomic<uint64_t> large_heaps_peak{0};
++
++bool is_large_shader_heap(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count, bool shader_visible) noexcept {
++    return type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && count >= 16384 && shader_visible;
++}
++
+ SIZE_T APIENTRY calc_heap(D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001*) {
+     return sizeof(DescriptorHeapRecord);
+ }
+@@ -48,11 +58,37 @@
+                                                                               : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+     ID3D12DescriptorHeap* heap = nullptr;
+     HRESULT hr = c->device->CreateDescriptorHeap(&desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&heap));
+-    if (FAILED(hr)) return hr;
++    if (FAILED(hr)) {
++        log_hangdiag("descriptor_heap_failed type=%u count=%u ddi_flags=0x%x gpu_flags=0x%x hr=%08lx live=%llu made=%llu freed=%llu peak=%llu",
++                     static_cast<unsigned>(desc.Type), static_cast<unsigned>(desc.NumDescriptors),
++                     static_cast<unsigned>(args->Flags), static_cast<unsigned>(desc.Flags),
++                     static_cast<unsigned long>(hr),
++                     static_cast<unsigned long long>(large_heaps_live.load(std::memory_order_relaxed)),
++                     static_cast<unsigned long long>(large_heaps_created.load(std::memory_order_relaxed)),
++                     static_cast<unsigned long long>(large_heaps_destroyed.load(std::memory_order_relaxed)),
++                     static_cast<unsigned long long>(large_heaps_peak.load(std::memory_order_relaxed)));
++        return hr;
++    }
++    static LogOnce first_large_shader_visible_heap;
++    if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && desc.NumDescriptors >= 16384 &&
++        first_large_shader_visible_heap.first())
++        log_hangdiag("descriptor_heap_large_ok type=%u count=%u flags=0x%x",
++                     static_cast<unsigned>(desc.Type), static_cast<unsigned>(desc.NumDescriptors),
++                     static_cast<unsigned>(desc.Flags));
+     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+     if (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) gpu = heap->GetGPUDescriptorHandleForHeapStart();
+     new (h.pDrvPrivate) DescriptorHeapRecord{{Tag::DescriptorHeap, 0, heap, c}, desc.Type, desc.NumDescriptors,
+                                              heap->GetCPUDescriptorHandleForHeapStart(), gpu};
++    if (is_large_shader_heap(desc.Type, desc.NumDescriptors,
++                             (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0)) {
++        const uint64_t live = large_heaps_live.fetch_add(1, std::memory_order_relaxed) + 1;
++        const uint64_t made = large_heaps_created.fetch_add(1, std::memory_order_relaxed) + 1;
++        uint64_t peak = large_heaps_peak.load(std::memory_order_relaxed);
++        while (peak < live && !large_heaps_peak.compare_exchange_weak(peak, live, std::memory_order_relaxed)) {}
++        log_hangdiag("descriptor_heap_created type=%u count=%u live=%llu made=%llu",
++                     static_cast<unsigned>(desc.Type), static_cast<unsigned>(desc.NumDescriptors),
++                     static_cast<unsigned long long>(live), static_cast<unsigned long long>(made));
++    }
+     c->live.fetch_add(1);
+     return S_OK;
+ }
+@@ -66,7 +102,16 @@
+         return;
+     }
+     drain_all(c, Drain::Destroy);
++    const bool large = is_large_shader_heap(r->type, r->count, r->gpu.ptr != 0);
+     release_engine(r->h);
++    if (large) {
++        const uint64_t live_before = large_heaps_live.fetch_sub(1, std::memory_order_relaxed);
++        const uint64_t freed = large_heaps_destroyed.fetch_add(1, std::memory_order_relaxed) + 1;
++        log_hangdiag("descriptor_heap_destroyed count=%u live=%llu freed=%llu",
++                     static_cast<unsigned>(r->count),
++                     static_cast<unsigned long long>(live_before - 1),
++                     static_cast<unsigned long long>(freed));
++    }
+     poison(r->h);
+     c->live.fetch_sub(1);
+ }
+diff --git a/driver/umd/d3d12/engine-ddi/internal.h b/driver/umd/d3d12/engine-ddi/internal.h
+--- a/driver/umd/d3d12/engine-ddi/internal.h
++++ b/driver/umd/d3d12/engine-ddi/internal.h
+@@ -16,7 +16,9 @@
+ // One line on the AMDGPU_WDDM_LOG sink (stdio-log.h: nothing, stderr or a file), prefixed "engine-ddi: ".
+ void log_line(const char* format, ...) noexcept;
+ // A refusal: the same line, also on the debugger's output. A game's stderr goes nowhere, and refusals are rare.
+-void log_refusal(const char* format, ...) noexcept;
++void log_refusal(const char* format, ...) noexcept;
++// Rare diagnostics with a dedicated quota and release-mode debugger output.
++void log_hangdiag(const char* format, ...) noexcept;
+ 
+ // Diagnostic lines written once a process, through log_refusal. first() is true for its first caller only; once
+ // it was, done() and first() cost one relaxed load. Constant-initialized: a namespace-scope instance needs no guard.

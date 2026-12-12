@@ -1,0 +1,17 @@
+# Historical branches
+
+No tags or GitHub releases in overlay at inspection.
+
+```
+origin 5f4c37d966d58543800bb53f292e6bb485a34a03
+origin/bd254-diagnostics 54179629d2d482a83d07947fac8b98a7c1a309ae
+origin/diagnostics/l2-allocation-stage-20261114 64ff91454bbbe2b898577fa41bfa98577e478b4d
+origin/diagnostics/l2-hangdiag-release-20261114 cb0bdb519140f27117ab651a64971c50eabba740
+origin/diagnostics/l2-heap-lifetime-20261114 d85cead6d7ea5203ebe435f6b38fb116cf9409ba
+origin/diagnostics/l2-mode-switch-20261112 e366a897aac92cbf069c7cfab6bcf4a5e6d70b64
+origin/experiment/l2-small-descriptor-heaps 1afcac3c37cd12811df4321626e75e610a6e90f3
+origin/feature/l2-agp-warning-only 082ddea66a6add25e288591c6351b4dedcb901ec
+origin/fix/shared-resize-layout-20261111 5095fecd6e39279e608aee3cee9cef6213a4d8b3
+origin/main 5f4c37d966d58543800bb53f292e6bb485a34a03
+origin/try/d3d9on12-bare-allocation 90dbaa05abd963764a096adab61da37bdc7c6251
+```
