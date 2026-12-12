@@ -36,3 +36,10 @@ reg query "HKLM\Software\Microsoft\Direct3D\Direct3D9on12" /v MaxSRVHeapSize /re
 3. Якщо бажаєте скасувати також налаштування пам’яті, це окремий ROLLBACK.cmd. Перевірте журнал операції. Скрипти не змінюють ACL, Test Mode, Secure Boot чи EFI.
 
 Кандидат з [Windows CI](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49037621413) має SHA256 1a5442a5531c473454e7ad1c5f00c255d06b294c1bc29e20ee573e43ee93377a. Оригінальний x86 UMD має SHA256 ad1e71c9ebd67e9e66551cb23af69ea3a9cabde906f77da65e199f775aa14efa.
+
+## Артефакти GitHub Actions
+
+- [Основний фікс 65536](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49038737085/artifacts/16644476371)
+- [Патч з додатковим модулем x86](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49039155006/artifacts/16644351630)
+
+Для завантаження з Actions може знадобитися вхід. Після завершення строку зберігання артефакти можна перебудувати за рецептом цієї гілки. Контрольні суми в docs/TEST_RESULTS.md.

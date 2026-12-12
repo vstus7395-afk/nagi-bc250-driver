@@ -36,3 +36,10 @@
 ### Збірка портованого коду
 
 [Actions 49037621413](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49037621413), dc6e37f968166a14438b78dda9dc05c0f677162d. Компіляція Windows x86 release clang-cl за рецептом build-umd-d3d12.ps1 пройшла, артефакт 16643819030 має SHA256 4bad15d8a32605692a70a105e0672aa557a9fcb30d350dfe66a2238515db971d. Отримана DLL має 4 276 224 байти, SHA256 1a5442a5531c473454e7ad1c5f00c255d06b294c1bc29e20ee573e43ee93377a. Порівняння pefile із підписаним оригіналом показало однакові Machine 0x14c, ProductVersion 0.7.216.117-tester.39v5, усі 160 імпортів за бібліотекою, ім’ям та ordinal, єдиний експорт OpenAdapter12 за ordinal 1. У кандидата розмір таблиці підписів 0. Відповідність PE не доводить сумісність завантаження в конкретному середовищі. KMD, INF, CAT, x64 і рушії взято з оригіналу, не перебудовано.
+
+### Фінальні артефакти
+
+[Збірка x86](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49037621413) і [тести та пакування](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49039155006) завершені успішно. Windows PowerShell 5.1 на тимчасових файлах перевірив копію, повторне застосування, збереження ACL, повернення оригіналу, відхилення пошкодженої копії та автоматичне відновлення після змодельованої помилки. Запис у реальний DriverStore, перевірка активного шляху на BC-250 та завантаження DLL Windows не виконувалися.
+
+- [NAGI-39v5-L2-Patch.zip](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49039155006/artifacts/16644351630) SHA256 a9e514f34da2ba09a8b6292d5e79f1e58b751963bf66bd1ecfee23694aabb53f. 45 файлів у маніфесті.
+- NAGI-39v5-BC250-L2-Full.zip у чаті. SHA256 17bcfd856e254ecd14e9343dd16c2878fad8987f04334ccd759b44d8a89f9af6. 48 файлів у маніфесті. Додано START-UA.txt, незмінений офіційний ZIP і його INSTALL.md. У двох архівах перевірено CRC, всі хеші та повноту переліку.
