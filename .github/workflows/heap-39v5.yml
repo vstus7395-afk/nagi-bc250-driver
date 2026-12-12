@@ -1,0 +1,32 @@
+name: Verify 65536 and rollback
+on:
+  push:
+    branches: [port/l2-39v5]
+    paths: [tools/set-bc250-heap-limit.ps1, tools/test-bc250-heap-limit.ps1, .github/workflows/heap-39v5.yml]
+permissions:
+  contents: read
+jobs:
+  registry:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: .\tools\test-bc250-heap-limit.ps1
+      - shell: powershell
+        run: |
+          New-Item -ItemType Directory package\tools | Out-Null
+          Copy-Item INSTALL.cmd,ROLLBACK.cmd package
+          Copy-Item tools\set-bc250-heap-limit.ps1 package\tools
+          Copy-Item README.md,docs,CHANGELOG.md,patches,upstream-39v5 package -Recurse
+          Set-Location package
+          $lines = Get-ChildItem -Recurse -File | ForEach-Object {
+            (Get-FileHash $_.FullName -Algorithm SHA256).Hash + '  ' + $_.FullName.Substring($pwd.Path.Length+1)
+          }
+          $lines | Set-Content -Encoding Ascii SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NAGI-39v5-L2-65536
+          path: package/
+          if-no-files-found: error

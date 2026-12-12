@@ -1,33 +1,28 @@
-# Nagi BC-250 driver investigation
+# NAGI 39v5 для BC-250 та Lineage II High Five
 
-This repository tracks the Lineage II / D3D9-on-D3D12 investigation for the AMD BC-250 (gfx1013) and the Nagi WDDM driver.
+Гілка port/l2-39v5. Windows 11 x64, клієнт x86, нативний D3D9On12. Стан на 13 грудня 2026. Усі зміни локальні для цієї гілки. Основний варіант зберігає штатні підписані DLL. Файли запуску призначені для розпакованого інсталяційного ZIP, а не для автоматичного запуску з GitHub.
 
-## Source and CI
+## Встановлення
 
-- Upstream source: `D-Ogi/amdgpu-wddm@v0.7.216.109-tester.37`.
-- `.github/workflows/import-source.yml` imports the full upstream source into `upstream-tester.37`, applies the experimental patch on `gdi1-experiment`, and compiles/runs the shared-surface contract test with x64 MSVC.
-- See [source import and test notes](docs/SOURCE_IMPORT_AND_TEST.md).
+1. Якщо NAGI уже працює й потрібен тільки фікс пам’яті, перейдіть одразу до кроку 2. Для переходу на 39v5 використайте оригінальний [архів автора](https://github.com/D-Ogi/amdgpu-wddm/releases/tag/v0.7.216.117-tester.39v5). Спочатку прочитайте files/INSTALL.md. Для вже налаштованого CKS див. розділ 3. Для переходу з версії без CKS умови суттєво інші. Офіційний інсталятор може змінювати EFI, Secure Boot, стан Smart App Control та BitLocker. Автор описує скидання Windows при першому переході на CKS. Заздалегідь збережіть дані, ключ відновлення та образ системи. Для 65536 ці зміни не потрібні. Наші скрипти не запускають офіційний інсталятор.
+2. Розпакуйте ZIP у локальну теку. Закрийте всі L2 та інші 32-бітні D3D9On12 програми. Запустіть INSTALL.cmd від адміністратора. Скрипт перевірить і виставить MaxSRVHeapSize = 65536 в HKLM Registry32. Діє на всі нові 32-бітні процеси D3D9On12, не обмежується L2. Перезапустіть гру. Перезавантаження для одного параметра не потрібне. Якщо політика Windows заблокувала запуск, не вимикайте захист.
+3. Перевірка з командного рядка Windows. Очікується REG_DWORD 0x10000. Читання ключа підтверджує збереження параметра, фактичний розмір виділення можна підтвердити тільки трасуванням.
 
-## Current experimental change
-
-- `patches/NAGI_GDI1_shared_open_fix.patch` — experimental compatibility patch for a narrowly validated GDI1 type-1 shared-texture allocation path when the resource-private record is absent.
-- The patch is **not a released driver**. The focused contract test is not a complete D3D12 UMD/KMD build and is not runtime validation on BC-250 hardware.
-- The patch is intended only for the exact tester.37 source revision.
-
-## Apply the patch manually
-
-From the root of the matching source checkout:
-
-```powershell
-git apply .\patches\NAGI_GDI1_shared_open_fix.patch
+```cmd
+reg query "HKLM\Software\Microsoft\Direct3D\Direct3D9on12" /v MaxSRVHeapSize /reg:32
 ```
 
-## Important diagnostic context
+## Відкат
 
-The captured BC-250 log showed repeated `OpenHeapAndResource` failures for the L2.exe process: resource private data was 0 bytes while the first allocation private data was 48 bytes (LB7A v1 prefix). The driver logged E_INVALIDARG (0x80070057) but surfaced it as E_OUTOFMEMORY (0x8007000e). This is a lead, not proof that these failures alone cause the black window.
+Закрийте гру. Якщо INSTALL.cmd створив копію, запустіть ROLLBACK.cmd від адміністратора. Відновиться попереднє число або відсутність параметра за останньою копією з BC250-39v5-heap-backups на робочому столі. Коли 65536 уже було встановлено, змін і нової копії немає, відкат цього запуску не потрібний. Скрипт не перезаписує інше, пізніше значення. Для конкретної копії використайте параметри -Rollback -BackupDirectory з повним шляхом до її теки у tools/set-bc250-heap-limit.ps1.
 
-The proposed decoder accepts only a GDI1 type-1 texture record and constructs a copy-only resource description. Other GDI allocation types and nonzero flags are rejected. The actual GDI1 trailer fields must still be validated against the target driver build and runtime behavior.
+Відкат реєстру не видаляє базовий драйвер. Для видалення бази див. files/INSTALL.md і files/uninstall.cmd відповідного релізу. Це не гарантує повернення старої конфігурації EFI або Windows. Для повного повернення збережіть окрему резервну копію системи до міграції.
 
-## Safety
+## Матеріали для наступної сесії
 
-Do not install an unverified build as the only bootable driver. Preserve a known-good boot option and a recovery path before testing custom kernel drivers.
+- [Історія 11 напрямків](docs/FIX_HISTORY.md) і [всі попередні коміти](CHANGELOG.md)
+- [Порівняння, вихідний код і відтворення](docs/UPSTREAM_MERGE.md) та [хеші збірок](docs/CI.md)
+- [Виконані перевірки та план апаратних тестів](docs/TEST_RESULTS.md)
+- [Реалізація create_heap](upstream-39v5/driver/umd/d3d12/engine-ddi/descriptors.cpp) та [патч](patches/L2-39v5.patch)
+
+На старій системі власник підтвердив припинення крітів після 65536. На 39v5 робота з реальним BC-250 не перевірена. Немає підтвердженого драйверного усунення AGP deactivated. Немає dinput8.dll і змін клієнта.

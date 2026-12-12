@@ -1,3 +1,5 @@
+> Історичні умови тесту для tester.37. На 39v5 використовуйте INSTALL.cmd і ROLLBACK.cmd за README.md. Старий діагностичний модуль на новий драйвер не встановлювати.
+
 # Smaller D3D9On12 descriptor heaps: experiment A
 
 This is a behavior change through an existing release setting, not another logging DLL and not a proven hang fix. Keep the installed ALLOCDIAG v2 DLL and the GDI1/shared-surface fixes. No compilation or driver replacement is needed for this experiment.

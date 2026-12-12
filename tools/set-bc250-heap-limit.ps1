@@ -55,8 +55,6 @@ function Set-HeapLimit($Base, [string]$Path, [string]$Root) {
     Write-Host "Verified backup: $folder"
     Write-Host 'Applied MaxSRVHeapSize=65536 in the 32-bit registry view.'
     Write-Host 'This affects new 32-bit D3D9On12 processes. No DLL or file permissions changed.'
-    Write-Host 'Keep the current diagnostic DLL. Start the recorder, then a fresh L2 process.'
-    Write-Host 'Check for descriptor_heap_large_ok with count=65536 in the new log.'
     return $folder
 }
 
@@ -86,7 +84,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     if (Get-Process -Name L2 -ErrorAction SilentlyContinue) { throw 'Close all L2 processes first.' }
     $desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
     if (-not $desktop -or -not (Test-Path -LiteralPath $desktop -PathType Container)) { throw 'Desktop folder not found.' }
-    $root = Join-Path $desktop 'BC250-heap-limit-backups'
+    $root = Join-Path $desktop 'BC250-39v5-heap-backups'
     $path = 'Software\Microsoft\Direct3D\Direct3D9on12'
     $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,
         [Microsoft.Win32.RegistryView]::Registry32)
