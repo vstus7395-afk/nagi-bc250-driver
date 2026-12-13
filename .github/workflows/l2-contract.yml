@@ -14,11 +14,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: overlay
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           repository: D-Ogi/amdgpu-wddm
+          path: upstream
           ref: 06ed42694ed640df2e4ab6edec6438e5b79edc15
           persist-credentials: false
       - shell: cmd
         run: |
+          git -C upstream apply --ignore-space-change ../overlay/patches/L2-39v5.patch || exit /b 1
+          cd upstream
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }} || exit /b 1
           cl /EHsc /std:c++17 driver\contract\test\shared-surface-test.cpp || exit /b 1
           shared-surface-test.exe

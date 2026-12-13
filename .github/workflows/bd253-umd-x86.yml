@@ -1,4 +1,4 @@
-name: BC250 L2 39v5 x86
+name: BC250 L2 39v5 R2 x86
 on:
   push:
     branches: [port/l2-39v5]
@@ -186,6 +186,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: L2-39v5-x86
+          name: L2-39v5-R2-x86
           path: out/d3d12-umd-x86/amdgpu_wddm_d3d12.dll
           if-no-files-found: error
