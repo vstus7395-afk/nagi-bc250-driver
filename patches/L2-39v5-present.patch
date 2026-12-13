@@ -1,0 +1,159 @@
+diff --git a/driver/umd/d3d12/present-outputs.h b/driver/umd/d3d12/present-outputs.h
+--- a/driver/umd/d3d12/present-outputs.h
++++ b/driver/umd/d3d12/present-outputs.h
+@@ -36,8 +36,9 @@
+     // source is not a surface the kernel present can read (present-copy.h). D3D12DDI_PRESENT_0051::AddedGpuWork
+     // "specifies whether there is added GPU work" (ref\ddi-display\d3d12umddi.md:42409), which is what the
+     // recorded copy is. A zero-copy present of a linear primary leaves it FALSE, exactly as before.
+-    bool added_gpu_work{};
+-};
++    bool added_gpu_work{};
++    bool direct_blt_bypassed{}; // L2 candidate: a linear source took the ordered copy instead.
++};
+ // BD-133, review finding 8: the one new decision of pfnPresent, so that it is host-tested and not only compiled.
+ // direct is the zero-copy answer for a linear primary (engine-ddi present_allocation, stage 3); copy is the
+ // recorded copy for every other source of this device (present_copy_allocation, stage 6). The order and the
+@@ -59,12 +60,20 @@
+     HRESULT (*copy)(void* state,D3DKMT_HANDLE* allocation){};
+ };
+ inline HRESULT present_source(const PresentSourceHooks& hooks,PresentSources& from,unsigned& stage,
+-                              const DXGI_DDI_PRESENT_FLAGS& flags) noexcept {
+-    if(!hooks.direct || !hooks.copy)return E_INVALIDARG;
+-    from.source=0;from.added_gpu_work=false;
+-    stage=3;
+-    HRESULT hr=hooks.direct(hooks.state,&from.source);
+-    if(hr==S_OK)return S_OK;
++                              const DXGI_DDI_PRESENT_FLAGS& flags,
++                              bool force_blt_copy=false) noexcept {
++    if(!hooks.direct || !hooks.copy)return E_INVALIDARG;
++    from.source=0;from.added_gpu_work=false;from.direct_blt_bypassed=false;
++    stage=3;
++    HRESULT hr=hooks.direct(hooks.state,&from.source);
++    // BD-408 can make the X8 D3D9 back buffer an ordinary shared linear surface.
++    // A windowed Blt must not use its queue's BC2C UMD context: the KMD rejects it.
++    // The caller opts L2 into the established BD-133 copy/context/fence route.
++    // All other callers and non-Blt/Flip answers retain their original policy.
++    if(hr==S_OK){
++        if(!force_blt_copy || !present_copy_flags_admitted(flags))return S_OK;
++        from.direct_blt_bypassed=true;
++    }
+     from.source=0;
+     if(!present_copy_flags_admitted(flags)){stage=8;return E_INVALIDARG;}
+     stage=6;
+diff --git a/driver/umd/d3d12/native-tables.cpp b/driver/umd/d3d12/native-tables.cpp
+--- a/driver/umd/d3d12/native-tables.cpp
++++ b/driver/umd/d3d12/native-tables.cpp
+@@ -21,8 +21,9 @@
+ #include "heap-import.h"
+ #include "engine-ddi/entry.h"
+ #include <atomic>
+-#include <cstring>
+-#include "stdio-log.h"
++#include <cstring>
++#include <cstdio>
++#include "stdio-log.h"
+ 
+ namespace native12 {
+ namespace {
+@@ -344,7 +345,21 @@
+                 "(Bc250SnapshotFormat): a refusal of this present is the format's, not the present context's",
+                 lb7a,dxgi,copy);
+ }
+-// The surface's allocation and a context go back to the runtime, which makes the kernel call: the queue's context
++// L2-only A/B candidate. Read the process name once, never the current directory or a registry setting.
++// A truncated or failed image-name read leaves the upstream policy unchanged.
++bool l2_windowed_present_candidate() noexcept {
++    static const bool enabled=[]() noexcept {
++        wchar_t image[1024]{};
++        constexpr DWORD capacity=static_cast<DWORD>(sizeof(image)/sizeof(image[0]));
++        const DWORD n=GetModuleFileNameW(nullptr,image,capacity);
++        if(!n || n>=capacity)return false;
++        const wchar_t* name=image;
++        for(DWORD i=0;i<n;++i)if(image[i]==L'\\' || image[i]==L'/')name=image+i+1;
++        return CompareStringOrdinal(name,-1,L"L2.exe",-1,TRUE)==CSTR_EQUAL;
++    }();
++    return enabled;
++}
++// The surface's allocation and a context go back to the runtime, which makes the kernel call: the queue's context
+ // for a linear primary, the present context for a copied source (BD-133, present-context.h).
+ // stage: 1 arguments, 2 queue, 3 surface, 4 destination, 5 outputs, 6 the copy of a source that is no linear
+ // primary (BD-133), 7 the present context of that copy (BD-133), 8 a source that needs the copy in a present that is
+@@ -385,8 +400,25 @@
+         hr=engine_ddi::present_destination_allocation(call.engine,args->hDstResource,&from.destination);
+         if(hr!=S_OK)return hr;
+     }
+-    hr=present_source({&call,present_source_direct,present_source_copy},from,stage,args->Flags);
+-    if(stage==8)present_copy_flags_refused(args->Flags.Value);
++    const bool l2_candidate=l2_windowed_present_candidate();
++    hr=present_source({&call,present_source_direct,present_source_copy},from,stage,args->Flags,l2_candidate);
++    if(l2_candidate){
++        // Fixed first-eight budgets for Blt and other presents separately, even in release builds.
++        // Do not log each frame, expose handles, change synchronization or enable full DDI tracing.
++        static std::atomic<unsigned> blt_notes{0},other_notes{0};
++        auto& notes=present_copy_flags_admitted(args->Flags)?blt_notes:other_notes;
++        unsigned n=notes.load(std::memory_order_relaxed);
++        while(n<8 && !notes.compare_exchange_weak(n,n+1,std::memory_order_relaxed)){}
++        if(n<8){
++            char line[256];
++            sprintf_s(line,sizeof(line),"L2-PRESENT flags=%x stage=%u hr=%08lx direct_blt_bypassed=%u added_gpu_work=%u source=%u separate_context=%u\\n",
++                args->Flags.Value,stage,static_cast<unsigned long>(hr),unsigned(from.direct_blt_bypassed),
++                unsigned(from.added_gpu_work),unsigned(from.source!=0),
++                unsigned(call.present_context!=nullptr && call.present_context!=queue_context));
++            OutputDebugStringA(line);
++        }
++    }
++    if(stage==8)present_copy_flags_refused(args->Flags.Value);
+     if(hr!=S_OK)return hr;
+     if(from.added_gpu_work){
+         from.context=call.present_context;
+diff --git a/driver/umd/d3d12/present-outputs-test.cpp b/driver/umd/d3d12/present-outputs-test.cpp
+--- a/driver/umd/d3d12/present-outputs-test.cpp
++++ b/driver/umd/d3d12/present-outputs-test.cpp
+@@ -748,7 +748,35 @@
+             assert(stage==3 && from.source==0x40000100 && !from.added_gpu_work);
+             assert(calls.direct_calls==1 && calls.copy_calls==0);
+         }
+-        // A source stage 3 refuses, in a windowed Blt: stage 6 answers, its allocation goes to the runtime, added work
++        // L2 policy: a newly linear source must take the ordered BD-133 copy for windowed Blt.
++        // The direct allocation is discarded; only the copy allocation is published.
++        for(const DXGI_DDI_PRESENT_FLAGS& f:{blt,tearing}){
++            calls={S_OK,S_OK,0x40000100,0x40000200,0,0};
++            from=PresentSources{};
++            assert(present_source(hooks,from,stage,f,true)==S_OK);
++            assert(stage==6 && from.source==0x40000200 && from.added_gpu_work && from.direct_blt_bypassed);
++            assert(calls.direct_calls==1 && calls.copy_calls==1);
++        }
++        // No change to exclusive Flip or other non-windowed flags.
++        for(const DXGI_DDI_PRESENT_FLAGS& f:{flip,both,none_flags}){
++            calls={S_OK,E_FAIL,0x40000100,0,0,0};
++            from=PresentSources{};
++            assert(present_source(hooks,from,stage,f,true)==S_OK);
++            assert(stage==3 && from.source==0x40000100 && !from.added_gpu_work && !from.direct_blt_bypassed);
++            assert(calls.direct_calls==1 && calls.copy_calls==0);
++        }
++        // A forced copy failure never falls back to a source on the wrong context.
++        calls={S_OK,E_OUTOFMEMORY,0x40000100,0,0,0};
++        from=PresentSources{};
++        assert(present_source(hooks,from,stage,blt,true)==E_OUTOFMEMORY);
++        assert(stage==6 && !from.source && !from.added_gpu_work && from.direct_blt_bypassed);
++        assert(calls.direct_calls==1 && calls.copy_calls==1);
++        // A non-linear source already used the copy: the candidate must not mark that as bypassed.
++        calls={E_INVALIDARG,S_OK,0,0x40000200,0,0};
++        from=PresentSources{};
++        assert(present_source(hooks,from,stage,blt,true)==S_OK);
++        assert(stage==6 && from.source==0x40000200 && from.added_gpu_work && !from.direct_blt_bypassed);
++        // A source stage 3 refuses, in a windowed Blt: stage 6 answers, its allocation goes to the runtime, added work
+         // is reported.
+         calls={E_INVALIDARG,S_OK,0,0x40000200,0,0};
+         from=PresentSources{};
+@@ -782,8 +810,8 @@
+         assert(present_source({&calls,nullptr,copy},from,stage,blt)==E_INVALIDARG);
+         assert(present_source({&calls,direct,nullptr},from,stage,blt)==E_INVALIDARG);
+     }
+-    std::puts("PASSED: Present asks the copy only when the zero-copy source is refused, and only for a windowed Blt "
+-              "(a Flip is refused before the copy is recorded)");
++    std::puts("PASSED: Present preserves upstream routing; L2 windowed Blt may force the ordered copy for a linear source; "
++              "Flip is unchanged; copy failure never publishes the direct allocation");
+ 
+     reuse_rule();
+     list_ticket_record();
