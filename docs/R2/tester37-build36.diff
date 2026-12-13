@@ -1,0 +1,695 @@
+diff --git a/driver/contract/bc250_shared_surface.h b/driver/contract/bc250_shared_surface.h
+index 88c57a8bbe01eb44810f1dd5e197246c9b8819ef..e99486e2b2313ee0c8ece8d658d504e7b7b5e41c 100644
+--- a/driver/contract/bc250_shared_surface.h
++++ b/driver/contract/bc250_shared_surface.h
+@@ -100,6 +100,26 @@ typedef struct _BC250_SHARED_SURFACE {
+     unsigned long Access;
+ } BC250_SHARED_SURFACE;
+ 
++/* KMD CreateAllocation preserves the logical LB7A Size but gives VidMm whole 4096-byte pages.
++ * Check the engine's complete backing against those pages, without relaxing row-pitch agreement.
++ * Keep this arithmetic 64-bit in the WoW64 UMD too. Zero and overflowing sizes are not allocations.
++ * AllocationBytes is diagnostic output only, and is zero on an invalid logical size. */
++static __inline int Bc250SharedSurfaceLayoutFits(const BC250_SHARED_SURFACE *Surface,
++                                                unsigned long long EnginePitch,
++                                                unsigned long long EngineBytes,
++                                                unsigned long long *AllocationBytes)
++{
++    unsigned long long bytes;
++    if (AllocationBytes)
++        *AllocationBytes = 0;
++    if (!Surface || !Surface->Size || Surface->Size > ~0ull - 4095ull)
++        return 0;
++    bytes = (Surface->Size + 4095ull) & ~4095ull;
++    if (AllocationBytes)
++        *AllocationBytes = bytes;
++    return EnginePitch && EnginePitch == Surface->Pitch && EngineBytes && EngineBytes <= bytes;
++}
++
+ /* Which records an opener admits. RequireShared 1 takes only a record that shares; AccessMask is
+  * the set of BC250_SURFACE_RESOURCE_* access bits it admits (0: a plain texture only). */
+ typedef struct _BC250_SHARED_SURFACE_ADMIT {
+@@ -342,6 +362,88 @@ static __inline int Bc250SharedSurfaceDecodeWhy(const void *ResourceData, unsign
+                                           Why);
+ }
+ 
++/* BD-253 / D3D9On12 interop: decodes a bare allocation where the runtime handed no resource record
++ * (ResourceBytes == 0), as D3D9On12, GDI texture swapchains and Qt backing stores do.
++ * Admits a 48-byte BC250_GDI_PRIVATE (GDI texture, Type 1) or a 32-byte BC250_WDDM_ALLOCATION_PRIVATE (LB7A v1). */
++static __inline int Bc250SharedSurfaceDecodeBareAllocation(const void *AllocationData, unsigned int AllocationBytes,
++                                                          BC250_SHARED_SURFACE *Out, const char **Why)
++{
++    BC250_GDI_PRIVATE blob;
++    const AMDGPU_WDDM_SURFACE_FORMAT *row = 0;
++    const char *why = BC250_SHARED_SURFACE_WHY_ARGUMENTS;
++    int status = BC250_SHARED_SURFACE_MALFORMED;
++    unsigned int i;
++    unsigned char *dst;
++
++    dst = (unsigned char *)&blob;
++    for (i = 0; i < (unsigned int)sizeof(blob); ++i)
++        dst[i] = 0;
++
++    for (;;) {
++        if (!Out || !AllocationData)
++            break;
++        why = BC250_SHARED_SURFACE_WHY_ALLOCATION_LENGTH;
++        if (AllocationBytes == (unsigned int)sizeof(BC250_GDI_PRIVATE)) {
++            const unsigned char *src = (const unsigned char *)AllocationData;
++            for (i = 0; i < (unsigned int)sizeof(blob); ++i)
++                dst[i] = src[i];
++            why = BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD;
++            if (blob.Magic != BC250_GDI_PRIVATE_MAGIC || blob.Type != 1ul /* D3DKMDT_GDISURFACE_TEXTURE */ ||
++                blob.Flags || blob.Reserved)
++                break;
++        } else if (AllocationBytes == (unsigned int)sizeof(BC250_WDDM_ALLOCATION_PRIVATE)) {
++            const unsigned char *src = (const unsigned char *)AllocationData;
++            for (i = 0; i < (unsigned int)sizeof(blob.Surface); ++i)
++                dst[i] = src[i];
++        } else {
++            break;
++        }
++
++        why = BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD;
++        if (blob.Surface.Magic != BC250_WDDM_ALLOCATION_PRIVATE_MAGIC || blob.Surface.Version != 1)
++            break;
++
++        why = BC250_SHARED_SURFACE_WHY_FORMAT;
++        row = amdgpu_wddm_surface_admit(amdgpu_wddm_surface_format_by_d3dddi((unsigned int)blob.Surface.Format),
++                                        AMDGPU_WDDM_SURFACE_COMPOSED);
++        if (!row || !row->dxgi) {
++            status = BC250_SHARED_SURFACE_FORMAT;
++            break;
++        }
++
++        why = BC250_SHARED_SURFACE_WHY_EXTENT;
++        if (!blob.Surface.Width || !blob.Surface.Height ||
++            blob.Surface.Width > BC250_SHARED_MAX_EDGE || blob.Surface.Height > BC250_SHARED_MAX_EDGE)
++            break;
++
++        why = BC250_SHARED_SURFACE_WHY_ALLOCATION_GEOMETRY;
++        if (!Bc250SharedSurfaceGeometry(&blob.Surface, row->bytes_per_pixel))
++            break;
++
++        status = BC250_SHARED_SURFACE_OK;
++        why = BC250_SHARED_SURFACE_WHY_OK;
++        break;
++    }
++
++    if (Why)
++        *Why = why;
++    if (status != BC250_SHARED_SURFACE_OK)
++        return status;
++
++    Out->Width = blob.Surface.Width;
++    Out->Height = blob.Surface.Height;
++    Out->Pitch = blob.Surface.Pitch;
++    Out->DxgiFormat = row->dxgi;
++    Out->D3dDdiFormat = blob.Surface.Format;
++    Out->BindFlags = BC250_SHARED_BIND_SHADER_RESOURCE | BC250_SHARED_BIND_RENDER_TARGET;
++    Out->BytesPerPixel = row->bytes_per_pixel;
++    Out->Size = blob.Surface.Size;
++    Out->MiscFlags = 0;
++    Out->Shared = 1;
++    Out->Access = 0;
++    return BC250_SHARED_SURFACE_OK;
++}
++
+ static __inline int Bc250SharedSurfaceDecode(const void *ResourceData, unsigned int ResourceBytes,
+                                              const void *AllocationData, unsigned int AllocationBytes,
+                                              BC250_SHARED_SURFACE *Out)
+diff --git a/driver/contract/test/shared-surface-test.cpp b/driver/contract/test/shared-surface-test.cpp
+index 61c2e0d0aa25f474e0ab5f5a3d27463b2fb5d941..e7c96cf7ba763987e6f02b2369ab39ed77e9ada5 100644
+--- a/driver/contract/test/shared-surface-test.cpp
++++ b/driver/contract/test/shared-surface-test.cpp
+@@ -423,6 +423,120 @@ int main() {
+         check(composed >= 5 && round_trips >= composed, "every composed row encodes and decodes, with its sRGB view");
+     }
+ 
++    // BD-253 / D3D9On12 bare allocation decode (48-byte GDI1 and 32-byte LB7A v1)
++    {
++        BC250_GDI_PRIVATE gdi{};
++        gdi.Surface.Magic = BC250_WDDM_ALLOCATION_PRIVATE_MAGIC;
++        gdi.Surface.Version = 1;
++        gdi.Surface.Width = 256;
++        gdi.Surface.Height = 254;
++        gdi.Surface.Pitch = 1024;
++        gdi.Surface.Format = 21; // D3DDDIFMT_A8R8G8B8
++        gdi.Surface.Size = 0x40000;
++        gdi.Magic = BC250_GDI_PRIVATE_MAGIC;
++        gdi.Type = 1; // D3DKMDT_GDISURFACE_TEXTURE
++        gdi.Flags = 0;
++        gdi.Reserved = 0;
++
++        BC250_SHARED_SURFACE bare{};
++        const char* why = nullptr;
++        check(Bc250SharedSurfaceDecodeBareAllocation(&gdi, sizeof(gdi), &bare, &why) == BC250_SHARED_SURFACE_OK &&
++                  bare.Width == 256 && bare.Height == 254 && bare.Pitch == 1024 &&
++                  bare.DxgiFormat == 87 /* DXGI_FORMAT_B8G8R8A8_UNORM */ && bare.Shared == 1 &&
++                  (bare.BindFlags & BC250_SHARED_BIND_RENDER_TARGET) &&
++                  (bare.BindFlags & BC250_SHARED_BIND_SHADER_RESOURCE),
++              "bare allocation: 48-byte GDI1 texture decodes with RT and SRV bindings");
++
++        BC250_WDDM_ALLOCATION_PRIVATE lb7a = gdi.Surface;
++        why = nullptr;
++        check(Bc250SharedSurfaceDecodeBareAllocation(&lb7a, sizeof(lb7a), &bare, &why) == BC250_SHARED_SURFACE_OK &&
++                  bare.Width == 256 && bare.Height == 254 && bare.Pitch == 1024 &&
++                  bare.DxgiFormat == 87 /* DXGI_FORMAT_B8G8R8A8_UNORM */,
++              "bare allocation: 32-byte LB7A v1 decodes");
++
++        // Malformed GDI1
++        BC250_GDI_PRIVATE bad_gdi = gdi;
++        bad_gdi.Type = 2; // Staging, not texture
++        check(Bc250SharedSurfaceDecodeBareAllocation(&bad_gdi, sizeof(bad_gdi), &bare, &why) != BC250_SHARED_SURFACE_OK,
++              "bare allocation: non-texture GDI type refused");
++
++        bad_gdi = gdi;
++        bad_gdi.Magic = 0x12345678;
++        check(Bc250SharedSurfaceDecodeBareAllocation(&bad_gdi, sizeof(bad_gdi), &bare, &why) != BC250_SHARED_SURFACE_OK,
++              "bare allocation: bad GDI magic refused");
++
++        check(Bc250SharedSurfaceDecodeBareAllocation(&gdi, sizeof(gdi) - 1, &bare, &why) != BC250_SHARED_SURFACE_OK,
++              "bare allocation: short size refused");
++    }
++
++    // Shared-open layout uses the physical page allocation, not the logical record size.
++    {
++        BC250_SHARED_SURFACE surface{};
++        surface.Pitch = 5632;
++        surface.Size = 4708352; // 1408 padded pixels * 836 rows * 4 bytes
++        unsigned long long allocation = 0;
++        check(Bc250SharedSurfaceLayoutFits(&surface, 5632, 4710400, &allocation) && allocation == 4710400,
++              "layout: partial final page is available to the engine (old comparison refused)");
++        check(!Bc250SharedSurfaceLayoutFits(&surface, 5632, 4710401, &allocation),
++              "layout: one byte beyond the physical allocation is refused");
++        check(!Bc250SharedSurfaceLayoutFits(&surface, 5888, 4710400, &allocation),
++              "layout: page rounding never permits a different row pitch");
++        surface.Size = 4710400;
++        check(Bc250SharedSurfaceLayoutFits(&surface, 5632, 4710400, &allocation) && allocation == surface.Size,
++              "layout: an exact page allocation stays unchanged");
++        surface.Size = 0xffffffffull;
++        check(Bc250SharedSurfaceLayoutFits(&surface, 5632, 0x100000000ull, &allocation) &&
++                  allocation == 0x100000000ull,
++              "layout: UINT32_MAX rounds in 64 bits even in the x86 UMD");
++        surface.Size = ~0ull - 4095ull;
++        check(Bc250SharedSurfaceLayoutFits(&surface, 5632, surface.Size, &allocation) && allocation == surface.Size,
++              "layout: largest non-overflowing page allocation");
++        surface.Size++;
++        check(!Bc250SharedSurfaceLayoutFits(&surface, 5632, 4096, &allocation) && allocation == 0,
++              "layout: page rounding overflow is refused");
++        surface.Size = ~0ull;
++        check(!Bc250SharedSurfaceLayoutFits(&surface, 5632, 4096, &allocation) && allocation == 0,
++              "layout: UINT64_MAX is refused");
++        surface.Size = 0;
++        check(!Bc250SharedSurfaceLayoutFits(&surface, 5632, 4096, &allocation) && allocation == 0,
++              "layout: zero logical bytes are refused");
++        surface.Size = 4096;
++        check(!Bc250SharedSurfaceLayoutFits(&surface, 5632, 0, &allocation),
++              "layout: zero engine backing is refused");
++        surface.Pitch = 0;
++        check(!Bc250SharedSurfaceLayoutFits(&surface, 0, 4096, &allocation),
++              "layout: zero pitches are refused");
++        check(!Bc250SharedSurfaceLayoutFits(nullptr, 256, 4096, &allocation) && allocation == 0,
++              "layout: null surface is refused");
++
++        // Synthetic geometry, not measured RADV output. Sweep both dimensions independently.
++        // Compute the reference page count by division, independently of the production bit mask.
++        for (unsigned axis = 0; axis < 2; ++axis) {
++            bool all_fit = true, all_short_refused = true, all_pitches_refused = true;
++            unsigned rescued = 0;
++            for (unsigned edge = 1; edge <= 2048; ++edge) {
++                const unsigned width = axis == 0 ? edge : 1327;
++                const unsigned height = axis == 0 ? 949 : edge;
++                const unsigned pitch = ((width + 63u) / 64u) * 256u;
++                const unsigned rows = ((height + 3u) / 4u) * 4u;
++                surface.Pitch = pitch;
++                surface.Size = static_cast<unsigned long long>(pitch) * rows;
++                const unsigned long long pages = (surface.Size / 4096 + (surface.Size % 4096 != 0)) * 4096;
++                all_fit &= Bc250SharedSurfaceLayoutFits(&surface, pitch, pages, nullptr) != 0;
++                rescued += pages > surface.Size ? 1u : 0u;
++                all_pitches_refused &= !Bc250SharedSurfaceLayoutFits(&surface, pitch + 256ull, pages, nullptr);
++                surface.Size = pages - 4096;
++                all_short_refused &= !Bc250SharedSurfaceLayoutFits(&surface, pitch, pages, nullptr);
++            }
++            check(all_fit && rescued != 0, axis == 0 ? "horizontal resize: valid rounded layouts admitted"
++                                                    : "vertical resize: valid rounded layouts admitted");
++            check(all_short_refused, axis == 0 ? "horizontal resize: insufficient allocations refused"
++                                              : "vertical resize: insufficient allocations refused");
++            check(all_pitches_refused, axis == 0 ? "horizontal resize: pitch mismatches refused"
++                                               : "vertical resize: pitch mismatches refused");
++        }
++    }
++
+     // The count the records quote, printed by the thing that knows it. Three documents disagreed about it before
+     // this line existed (44, 48 and 49), because each one was counted by hand (BD-075 review, 2026-10-06).
+     std::printf("%u checks, %u failures\n", checks, failures);
+diff --git a/driver/umd/d3d12/allocation-diag-policy.h b/driver/umd/d3d12/allocation-diag-policy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4093a6a5c58a3724f81a8db8475eb4f3ef07d0b
+--- /dev/null
++++ b/driver/umd/d3d12/allocation-diag-policy.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <atomic>
++#include <cstdint>
++
++namespace bc250_allocdiag {
++// One independent, renewing quota per event category. No allocation or locks.
++class Budget {
++    std::atomic<std::uint64_t> state_{0};
++public:
++    // 1: event, 2: one suppression marker, 0: skip. The caller supplies monotonic minutes.
++    unsigned take(std::uint32_t minute, unsigned limit) noexcept {
++        auto old = state_.load(std::memory_order_relaxed);
++        for (;;) {
++            const auto epoch = static_cast<std::uint32_t>(old >> 32);
++            // A delayed thread must not reset a newer epoch back to an older one.
++            const auto effective = minute > epoch ? minute : epoch;
++            const auto count = effective != epoch ? 0u : static_cast<std::uint32_t>(old);
++            if (count > limit) return 0;
++            const auto next = (std::uint64_t(effective) << 32) | (count + 1u);
++            if (state_.compare_exchange_weak(old, next, std::memory_order_relaxed))
++                return count < limit ? 1u : 2u;
++        }
++    }
++};
++// Only a loss already latched by the shell changes an allocation failure.
++// Ordinary OOM and other original results retain their existing semantics.
++constexpr std::int32_t descriptor_failure(std::int32_t original, bool lost) noexcept {
++    return lost ? static_cast<std::int32_t>(0x88760870u) : original;
++}
++}
+diff --git a/driver/umd/d3d12/allocation-diag.h b/driver/umd/d3d12/allocation-diag.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a23af00adc5a9d2d95a1740d22e86d08ba56a36c
+--- /dev/null
++++ b/driver/umd/d3d12/allocation-diag.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "allocation-diag-policy.h"
++#include <windows.h>
++#include <cstdarg>
++#include <cstdio>
++#include <limits>
++
++namespace bc250_allocdiag {
++enum class Channel : unsigned { Command, Descriptor, Resource, Hosted, Snapshot, Begin, Count };
++inline Budget budgets[static_cast<unsigned>(Channel::Count)];
++inline std::atomic<unsigned long long> sequence{0};
++inline thread_local unsigned long long request = 0;
++class Request {
++    unsigned long long previous_ = request;
++public:
++    Request() noexcept { request = sequence.fetch_add(1, std::memory_order_relaxed) + 1; }
++    ~Request() { request = previous_; }
++    Request(const Request&) = delete;
++    Request& operator=(const Request&) = delete;
++};
++inline void emitv(Channel channel, const char* format, va_list args) noexcept {
++    const auto decision = budgets[static_cast<unsigned>(channel)].take(
++        static_cast<std::uint32_t>(GetTickCount64() / 60000), 64);
++    if (!decision) return;
++    char text[640]{}, line[832]{};
++    if (decision == 2) std::snprintf(text, sizeof(text), "channel=%u suppressed_until_next_minute limit=64", unsigned(channel));
++    else std::vsnprintf(text, sizeof(text), format, args);
++    LARGE_INTEGER now{};
++    QueryPerformanceCounter(&now);
++    std::snprintf(line, sizeof(line), "BC250-ALLOCDIAG v=2 pid=%lu tid=%lu qpc=%lld request=%llu %s\n",
++        GetCurrentProcessId(), GetCurrentThreadId(), now.QuadPart, request, text);
++    OutputDebugStringA(line);
++}
++inline void emit(Channel channel, const char* format, ...) noexcept {
++    va_list args; va_start(args, format); emitv(channel, format, args); va_end(args);
++}
++// At most one process VA walk per minute, only after a failed create. These
++// observations do not decide whether an allocation is legal or whether to retry.
++inline void memory_snapshot() noexcept {
++    static Budget samples;
++    if (samples.take(static_cast<std::uint32_t>(GetTickCount64() / 60000), 1) != 1) return;
++    MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
++    const BOOL valid = GlobalMemoryStatusEx(&memory);
++    SYSTEM_INFO info{}; GetSystemInfo(&info);
++    auto address = reinterpret_cast<std::uintptr_t>(info.lpMinimumApplicationAddress);
++    const auto last = reinterpret_cast<std::uintptr_t>(info.lpMaximumApplicationAddress);
++    unsigned long long free_bytes = 0, largest = 0, committed = 0, reserved = 0;
++    bool complete = false;
++    while (address <= last) {
++        MEMORY_BASIC_INFORMATION region{};
++        if (!VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region))) break;
++        const auto bytes = static_cast<unsigned long long>(region.RegionSize);
++        if (region.State == MEM_FREE) { free_bytes += bytes; if (bytes > largest) largest = bytes; }
++        else if (region.State == MEM_COMMIT) committed += bytes;
++        else if (region.State == MEM_RESERVE) reserved += bytes;
++        const auto base = reinterpret_cast<std::uintptr_t>(region.BaseAddress);
++        if (!region.RegionSize) break;
++        if (region.RegionSize > (std::numeric_limits<std::uintptr_t>::max)() - base) { complete = true; break; }
++        const auto next = base + region.RegionSize;
++        if (next <= address) break;
++        if (next > last) { complete = true; break; }
++        address = next;
++    }
++    emit(Channel::Snapshot, "cpu_memory valid=%u va_complete=%u pointer_bits=%u physical_available=%llu "
++        "commit_available=%llu virtual_available=%llu va_free=%llu va_largest_free=%llu va_committed=%llu va_reserved=%llu",
++        unsigned(valid != FALSE), unsigned(complete), unsigned(sizeof(void*) * 8), memory.ullAvailPhys,
++        memory.ullAvailPageFile, memory.ullAvailVirtual, free_bytes, largest, committed, reserved);
++}
++}
+diff --git a/driver/umd/d3d12/engine-ddi/commands.cpp b/driver/umd/d3d12/engine-ddi/commands.cpp
+index 6dc3cecf2687f50991c193df174ae54decb0fd94..27e08fe247cbce19d023a252728f46f849e88243 100644
+--- a/driver/umd/d3d12/engine-ddi/commands.cpp
++++ b/driver/umd/d3d12/engine-ddi/commands.cpp
+@@ -201,11 +201,25 @@ void APIENTRY destroy_list(D3D12DDI_HDEVICE device, D3D12DDI_HCOMMANDLIST h) {
+ void APIENTRY close_list(D3D12DDI_HCOMMANDLIST h) {
+     CommandListRecord* l = list_of(h, "CloseCommandList");
+     if (!l) return;
++    if (!l->recording)
++        log_hangdiag("close_without_recording list=%p tid=%lu ms=%llu",
++                 static_cast<void*>(l), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
+     const HRESULT earlier = l->close_hr.load(std::memory_order_relaxed);
+-    if (FAILED(earlier)) return l->h.device->report_list(l->rt, earlier);
+-    record(l, [hr = &l->close_hr](ID3D12GraphicsCommandList* e) noexcept {
++    if (FAILED(earlier)) {
++        log_hangdiag("close_previous_failure list=%p hr=%08lx tid=%lu ms=%llu",
++                 static_cast<void*>(l), static_cast<unsigned long>(earlier), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
++        return l->h.device->report_list(l->rt, earlier);
++    }
++    record(l, [hr = &l->close_hr, l](ID3D12GraphicsCommandList* e) noexcept {
+         const HRESULT result = e->Close();
+-        if (FAILED(result)) hr->store(result, std::memory_order_relaxed);
++        if (FAILED(result)) {
++            log_hangdiag("engine_close_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                     static_cast<void*>(l), static_cast<unsigned long>(result), GetCurrentThreadId(),
++                     static_cast<unsigned long long>(GetTickCount64()));
++            hr->store(result, std::memory_order_relaxed);
++        }
+     });
+     // With the policy off, a tail left from before it was turned off names nothing (the teardown replayed it).
+     Replay* replay = l->h.device->replay;
+@@ -231,13 +245,21 @@ void APIENTRY reset_list(D3D12DDI_HCOMMANDLIST h, const D3D12DDIARG_RESETCOMMAND
+     const HRESULT closed = drain_list(l, Drain::Reset);
+     // D3D12 Close failures permanently invalidate that list (CPUEfficiency, Runtime Validation for Reset).
+     // A successful Close still permits the normal Reset below; this is not a device-wide latch.
+-    if (FAILED(closed)) return l->h.device->report_list(l->rt, closed);
++    if (FAILED(closed)) {
++        log_hangdiag("reset_previous_close_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                 static_cast<void*>(l), static_cast<unsigned long>(closed), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
++        return l->h.device->report_list(l->rt, closed);
++    }
+     DeviceContext* c = l->h.device;
+     auto* r = args ? record_of<CommandRecorderRecord>(args->hDrvCommandRecorder.pDrvPrivate, Tag::CommandRecorder, c)
+                    : nullptr;
+     // The pool may have been destroyed since it became the target: its record is poisoned then.
+     CommandPoolRecord* p = r ? record_of<CommandPoolRecord>(r->pool, Tag::CommandPool, c) : nullptr;
+     if (!p) {
++        log_hangdiag("reset_missing_pool list=%p tid=%lu ms=%llu",
++                 static_cast<void*>(l), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
+         c->report_list(l->rt, E_INVALIDARG);
+         return;
+     }
+@@ -247,6 +269,9 @@ void APIENTRY reset_list(D3D12DDI_HCOMMANDLIST h, const D3D12DDIARG_RESETCOMMAND
+         HRESULT hr = c->device->CreateCommandAllocator(l->type, __uuidof(ID3D12CommandAllocator),
+                                                        reinterpret_cast<void**>(&a));
+         if (FAILED(hr)) {
++            log_hangdiag("reset_allocator_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                     static_cast<void*>(l), static_cast<unsigned long>(hr), GetCurrentThreadId(),
++                     static_cast<unsigned long long>(GetTickCount64()));
+             a = nullptr;
+             c->report_list(l->rt, hr);
+             return;
+@@ -254,6 +279,9 @@ void APIENTRY reset_list(D3D12DDI_HCOMMANDLIST h, const D3D12DDIARG_RESETCOMMAND
+     }
+     HRESULT hr = l->list()->Reset(a, nullptr);
+     if (FAILED(hr)) {
++        log_hangdiag("engine_reset_failed list=%p hr=%08lx tid=%lu ms=%llu",
++                 static_cast<void*>(l), static_cast<unsigned long>(hr), GetCurrentThreadId(),
++                 static_cast<unsigned long long>(GetTickCount64()));
+         c->report_list(l->rt, hr);
+         return;
+     }
+diff --git a/driver/umd/d3d12/engine-ddi/context.cpp b/driver/umd/d3d12/engine-ddi/context.cpp
+index a1b445db39aa9479e5a9ecf2a5706e6fcb1dd9c6..ba8b795370e9858f23d4110a8e682f71fed70625 100644
+--- a/driver/umd/d3d12/engine-ddi/context.cpp
++++ b/driver/umd/d3d12/engine-ddi/context.cpp
+@@ -8,6 +8,7 @@
+ #include <tuple>
+ #include <type_traits>
+ #include "../stdio-log.h"
++#include "../allocation-diag.h"
+ 
+ namespace engine_ddi {
+ 
+@@ -72,6 +73,15 @@ void log_refusal(const char* format, ...) noexcept {
+     OutputDebugStringA(line);
+ }
+ 
++// Diagnostics compiled into the release UMD: the usual log_line debugger sink
++// is deliberately disabled outside lab flavour. Emit only bounded rare events.
++void log_hangdiag(const char* format, ...) noexcept {
++    va_list args;
++    va_start(args, format);
++    bc250_allocdiag::emitv(bc250_allocdiag::Channel::Command, format, args);
++    va_end(args);
++}
++
+ // ---- Release sequence ------------------------------------------------------------------------------------------
+ void ReleaseQueue::add(PendingRelease* node) noexcept {
+     node->next = head_;
+@@ -519,6 +529,7 @@ HRESULT create_device_context(const ContextCreateInfo* info, DeviceContext** out
+ 
+     auto* c = make_new<DeviceContext>();
+     if (!c) return E_OUTOFMEMORY;
++    log_hangdiag("channel_ready engine_abi=0x%x", static_cast<unsigned>(f.AbiVersion));
+     c->device = info->engine_device;
+     c->device->AddRef();
+     HRESULT hr = c->device->QueryInterface(__uuidof(ID3D12Device4), reinterpret_cast<void**>(&c->device4));
+diff --git a/driver/umd/d3d12/engine-ddi/ddi-modern-core.h b/driver/umd/d3d12/engine-ddi/ddi-modern-core.h
+index 0f9793fb07afcde227a45e55e01df69cc0fc116c..6c40fe292bb4027914eee9b25538dcf6cfd9bd29 100644
+--- a/driver/umd/d3d12/engine-ddi/ddi-modern-core.h
++++ b/driver/umd/d3d12/engine-ddi/ddi-modern-core.h
+@@ -2,6 +2,7 @@
+ // Typed adapters for WDK 10.0.28000.0 CORE 0095-0119. No table or argument
+ // prefix is treated as a different C type. Optional features remain unadvertised.
+ #pragma once
++#include "../allocation-diag.h"
+ #include <d3d12umddi.h>
+ #include "../ddi-entry.h" // the shell's AllowOutOfMemory contract
+ #include <cmath>
+@@ -41,10 +42,9 @@ inline HRESULT creation_status(const char* slot, HRESULT raw) noexcept {
+     if (FAILED(raw)) {
+         // Preserve the actual refusal for diagnosis without reporting an extra
+         // device error: this creation callback has its own admitted HRESULT.
+-        char line[160];
+-        sprintf_s(line, "modern CORE %s: hr %08lx, admitted %08lx\n", slot,
+-                  static_cast<unsigned long>(raw), static_cast<unsigned long>(admitted));
+-        OutputDebugStringA(line);
++        bc250_allocdiag::emit(bc250_allocdiag::Channel::Resource, "modern_CORE slot=%s raw_hr=%08lx admitted_hr=%08lx",
++            slot, static_cast<unsigned long>(raw), static_cast<unsigned long>(admitted));
++        bc250_allocdiag::memory_snapshot();
+     }
+     return admitted;
+ }
+@@ -222,6 +222,7 @@ template<class Core> struct Bridge {
+     template<class Resource> static HRESULT APIENTRY resource_create(
+         D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001* heap, D3D12DDI_HHEAP hh, D3D12DDI_HRTRESOURCE rt,
+         const Resource* s, const D3D12DDI_CLEAR_VALUES* clear, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session, D3D12DDI_HRESOURCE o) {
++        bc250_allocdiag::Request request_scope;
+         D3D12DDIARG_CREATERESOURCE_0088 d{};
+         if (s && !resource(*s, d)) return creation_status("CreateHeapAndResource", E_NOTIMPL);
+         // Forward through the composed shell callback, including its owner scope.
+diff --git a/driver/umd/d3d12/engine-ddi/descriptors.cpp b/driver/umd/d3d12/engine-ddi/descriptors.cpp
+index 0571fd9786284dbf3e3db474ae6e12c7dc485627..584e4c3e71f49444adab9d7e2acd12942cba5984 100644
+--- a/driver/umd/d3d12/engine-ddi/descriptors.cpp
++++ b/driver/umd/d3d12/engine-ddi/descriptors.cpp
+@@ -8,6 +8,7 @@
+ #include "internal.h"
+ #include "replay.h"
+ #include "byte-offset-view.h"
++#include "../allocation-diag.h"
+ 
+ namespace engine_ddi {
+ 
+@@ -41,14 +42,39 @@ HRESULT APIENTRY create_heap(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_D
+     if (args->Type >= D3D12DDI_DESCRIPTOR_HEAP_TYPE_NUM_TYPES || !args->NumDescriptors || args->NodeMask > 1 ||
+         (args->Flags & ~(D3D12DDI_DESCRIPTOR_HEAP_FLAG_CPU_VISIBLE | D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)))
+         return E_INVALIDARG;
++    bc250_allocdiag::Request request_scope;
++    if (c->lost()) {
++        bc250_allocdiag::emit(bc250_allocdiag::Channel::Descriptor, "descriptor_rejected_device_lost count=%u", args->NumDescriptors);
++        return kDriverDeviceRemoved;
++    }
+     D3D12_DESCRIPTOR_HEAP_DESC desc{};
+     desc.Type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(args->Type);
+     desc.NumDescriptors = args->NumDescriptors;
+     desc.Flags = (args->Flags & D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+                                                                               : D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+     ID3D12DescriptorHeap* heap = nullptr;
++    if (desc.NumDescriptors >= 1000000)
++        bc250_allocdiag::emit(bc250_allocdiag::Channel::Begin, "descriptor_begin type=%u count=%u flags=0x%x",
++            unsigned(desc.Type), desc.NumDescriptors, unsigned(desc.Flags));
+     HRESULT hr = c->device->CreateDescriptorHeap(&desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&heap));
+-    if (FAILED(hr)) return hr;
++    if (FAILED(hr)) {
++        const bool lost = c->lost();
++        const HRESULT result = bc250_allocdiag::descriptor_failure(hr, lost);
++        static_assert(bc250_allocdiag::descriptor_failure(E_OUTOFMEMORY, true) == kDriverDeviceRemoved);
++        bc250_allocdiag::emit(bc250_allocdiag::Channel::Descriptor,
++            "descriptor_failed type=%u count=%u ddi_flags=0x%x flags=0x%x raw_hr=%08lx returned_hr=%08lx lost=%u",
++            unsigned(desc.Type), desc.NumDescriptors, unsigned(args->Flags), unsigned(desc.Flags),
++            static_cast<unsigned long>(hr), static_cast<unsigned long>(result), unsigned(lost));
++        bc250_allocdiag::memory_snapshot();
++        return result;
++    }
++    // A single positive large-heap observation helps distinguish initial creation from rollover failures.
++    static LogOnce first_large_shader_visible_heap;
++    if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && desc.NumDescriptors >= 16384 &&
++        first_large_shader_visible_heap.first())
++        log_hangdiag("descriptor_heap_large_ok type=%u count=%u flags=0x%x",
++                     static_cast<unsigned>(desc.Type), static_cast<unsigned>(desc.NumDescriptors),
++                     static_cast<unsigned>(desc.Flags));
+     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+     if (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) gpu = heap->GetGPUDescriptorHandleForHeapStart();
+     new (h.pDrvPrivate) DescriptorHeapRecord{{Tag::DescriptorHeap, 0, heap, c}, desc.Type, desc.NumDescriptors,
+diff --git a/driver/umd/d3d12/engine-ddi/internal.h b/driver/umd/d3d12/engine-ddi/internal.h
+index f5e108ce39687c8d6e97be9bdc23029d9aa486ee..73a08b0ea4b2d4a990b7c0ebfb8cba10528cee10 100644
+--- a/driver/umd/d3d12/engine-ddi/internal.h
++++ b/driver/umd/d3d12/engine-ddi/internal.h
+@@ -17,6 +17,8 @@ namespace engine_ddi {
+ void log_line(const char* format, ...) noexcept;
+ // A refusal: the same line, also on the debugger's output. A game's stderr goes nowhere, and refusals are rare.
+ void log_refusal(const char* format, ...) noexcept;
++// Rare diagnostics with a dedicated quota and release-mode debugger output.
++void log_hangdiag(const char* format, ...) noexcept;
+ 
+ // Diagnostic lines written once a process, through log_refusal. first() is true for its first caller only; once
+ // it was, done() and first() cost one relaxed load. Constant-initialized: a namespace-scope instance needs no guard.
+diff --git a/driver/umd/d3d12/engine-ddi/resources.cpp b/driver/umd/d3d12/engine-ddi/resources.cpp
+index 027226ae4e17eedaa781b9175e35d802c4fe2b49..bafab795150ccb1567eda74aa4af4db88d58908f 100644
+--- a/driver/umd/d3d12/engine-ddi/resources.cpp
++++ b/driver/umd/d3d12/engine-ddi/resources.cpp
+@@ -3,6 +3,7 @@
+ // their tile slots are in tiles.cpp), resource_allocation, object_allocation, and the list slots that move data
+ // between resources (L10, L13, L17).
+ #include "internal.h"
++#include "../allocation-diag.h"
+ #include "replay.h"
+ #include "format-list.h"
+ #include "tight-alignment.h"
+@@ -870,7 +871,8 @@ HRESULT APIENTRY create_heap_and_resource_slot(D3D12DDI_HDEVICE device, const D3
+         // shape the runtime uses for which API call is otherwise unlogged (engine-ddi.h).
+         const D3D12DDIARG_CREATEHEAP_0001 h = heap_desc ? *heap_desc : D3D12DDIARG_CREATEHEAP_0001{};
+         const D3D12DDIARG_CREATERESOURCE_0088* r = res_desc;
+-        log_refusal("CreateHeapAndResource: %08lx reported as %08lx; heap description %s (%llu bytes, "
++        bc250_allocdiag::memory_snapshot();
++        bc250_allocdiag::emit(bc250_allocdiag::Channel::Resource, "CreateHeapAndResource: %08lx reported as %08lx; heap description %s (%llu bytes, "
+                     "alignment %llu, flags 0x%x, "
+                     "pool %u, cpu page %u), heap handle %s; resource description %s (type %u, %llux%u, depth %u, "
+                     "mips %u, format %u, samples %u, layout %u, flags 0x%x, castable %u), base resource %s, "
+@@ -969,8 +971,12 @@ HRESULT open_shared_surface(DeviceContext* c, const D3D12DDIARG_OPENHEAP_0003* a
+     // 2026-10-06). The strings are the header's literals, so the pointer outlives this call.
+     *why = BC250_SHARED_SURFACE_WHY_ARGUMENTS;
+     BC250_SHARED_SURFACE shared{};
+-    switch (Bc250SharedSurfaceDecodeWhy(args->pPrivateDriverData, args->PrivateDriverDataSize,
+-                                        first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why)) {
++    const int decode_status =
++        args->PrivateDriverDataSize == 0
++            ? Bc250SharedSurfaceDecodeBareAllocation(first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why)
++            : Bc250SharedSurfaceDecodeWhy(args->pPrivateDriverData, args->PrivateDriverDataSize,
++                                         first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why);
++    switch (decode_status) {
+     case BC250_SHARED_SURFACE_OK:
+         break;
+     case BC250_SHARED_SURFACE_FORMAT:
+@@ -998,14 +1004,30 @@ HRESULT open_shared_surface(DeviceContext* c, const D3D12DDIARG_OPENHEAP_0003* a
+     // an assertion about our own code, and a divergence names both numbers on one line instead of showing wrong
+     // pixels (BD-075 review, 2026-10-06).
+     *why = "layout agreement";
+-    if (surface.info.RowPitch != shared.Pitch || surface.backing_size > shared.Size) {
+-        log_line("shared open: the engine's linear image of this description has pitch %llu and needs %llu bytes; the "
+-                 "record says pitch %lu and %llu bytes",
+-                 static_cast<unsigned long long>(surface.info.RowPitch),
+-                 static_cast<unsigned long long>(surface.backing_size), shared.Pitch,
+-                 static_cast<unsigned long long>(shared.Size));
++    // VidMm receives ROUND_TO_PAGES(private->Size) in KMD CreateAllocation. The private record's
++    // Size remains the logical byte count, so compare with the actual page-rounded allocation.
++    unsigned long long shared_allocation_size = 0;
++    const bool layout_fits = Bc250SharedSurfaceLayoutFits(&shared, surface.info.RowPitch,
++                                                         surface.backing_size, &shared_allocation_size) != 0;
++    // Successful rounded opens must not consume the process-wide refusal budget during resize.
++    // Keep one positive diagnostic, and retain the operands for each actual layout refusal.
++    static std::atomic<bool> rounded_open_logged{false};
++    const bool first_rounded_open = layout_fits && surface.backing_size > shared.Size &&
++        !rounded_open_logged.exchange(true, std::memory_order_relaxed);
++    if (!layout_fits || first_rounded_open) {
++        log_refusal("shared open: layout %s for %llux%u format %u: engine pitch %llu, backing %llu; record pitch %lu, "
++                    "logical bytes %llu, page-rounded allocation %llu, memory %llu, alignment %llu",
++                    layout_fits ? "accepted (page rounding)" : "refused",
++                    static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<unsigned>(desc.Format),
++                    static_cast<unsigned long long>(surface.info.RowPitch),
++                    static_cast<unsigned long long>(surface.backing_size), shared.Pitch,
++                    static_cast<unsigned long long>(shared.Size),
++                    shared_allocation_size,
++                    static_cast<unsigned long long>(surface.info.MemorySize),
++                    static_cast<unsigned long long>(surface.info.MemoryAlignment));
++    }
++    if (!layout_fits)
+         return E_INVALIDARG;
+-    }
+ 
+     *why = "adopt";
+     AdoptRequest adopt{};
+diff --git a/driver/umd/d3d12/hosted-dispatch.cpp b/driver/umd/d3d12/hosted-dispatch.cpp
+index e6fbadfa77e9c8e7582ba4c0c439e1e4a9cd1cab..699905cd77516294bed5186f210e968e7ab4cf2c 100644
+--- a/driver/umd/d3d12/hosted-dispatch.cpp
++++ b/driver/umd/d3d12/hosted-dispatch.cpp
+@@ -6,6 +6,7 @@
+ #include <cstring>
+ #include <cstdio>
+ #include "ddi-trace.h"
++#include "allocation-diag.h"
+ 
+ namespace native12 {
+ namespace {
+@@ -897,7 +898,36 @@ int32_t HostedDispatch::dispatch(void* userdata,uint32_t op,void* argument) noex
+         char name[40];std::snprintf(name,sizeof(name),"replay-worker-op:%u",op);
+         ddi_failure_note(name,E_INVALIDARG);return static_cast<int32_t>(0xc000000du);
+     }
+-    return self->complete_operation(op,self->operation(op,argument));
++    const HRESULT hr = self->operation(op,argument);
++    if (FAILED(hr) && hr != E_PENDING) {
++        const char* stage = "other";
++        switch (op) {
++        case BC250_HOST_CreateAllocation2: stage="CreateAllocation2"; break;
++        case BC250_HOST_MapGpuVirtualAddress: stage="MapGpuVirtualAddress"; break;
++        case BC250_HOST_ReserveGpuVirtualAddress: stage="ReserveGpuVirtualAddress"; break;
++        case BC250_HOST_MakeResident: stage="MakeResident"; break;
++        case BC250_HOST_WaitForSynchronizationObjectFromCpu: stage="WaitFromCpu"; break;
++        case BC250_HOST_Lock2: stage="Lock2"; break;
++        case BC250_HOST_DestroyAllocation2: stage="DestroyAllocation2"; break;
++        default: break;
++        }
++        bc250_allocdiag::emit(bc250_allocdiag::Channel::Hosted,
++            "hosted_failed stage=%s op=%u raw_hr=%08lx", stage, op, static_cast<unsigned long>(hr));
++        if (op == BC250_HOST_MapGpuVirtualAddress) {
++            const auto& a=*static_cast<D3DDDI_MAPGPUVIRTUALADDRESS*>(argument);
++            bc250_allocdiag::emit(bc250_allocdiag::Channel::Hosted,
++                "map_failed pages=%llu minimum=%llu maximum=%llu base=%llu",
++                static_cast<unsigned long long>(a.SizeInPages), static_cast<unsigned long long>(a.MinimumAddress),
++                static_cast<unsigned long long>(a.MaximumAddress), static_cast<unsigned long long>(a.BaseAddress));
++        }
++        if (op == BC250_HOST_MakeResident) {
++            const auto& a=*static_cast<D3DDDI_MAKERESIDENT*>(argument);
++            bc250_allocdiag::emit(bc250_allocdiag::Channel::Hosted,
++                "resident_failed allocations=%u bytes_to_trim=%llu flags=0x%x", a.NumAllocations,
++                static_cast<unsigned long long>(a.NumBytesToTrim), a.Flags.Value);
++        }
++    }
++    return self->complete_operation(op,hr);
+ }
+ int32_t HostedDispatch::complete_operation(uint32_t op,HRESULT hr) noexcept {
+     if(!active_.load(std::memory_order_acquire) || !runtime_.handle || !domain_.entered())

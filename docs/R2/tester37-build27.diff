@@ -1,0 +1,169 @@
+diff --git a/driver/contract/bc250_shared_surface.h b/driver/contract/bc250_shared_surface.h
+index 88c57a8bbe01eb44810f1dd5e197246c9b8819ef..f0307896b75d1b673311c0db312e2918d1775727 100644
+--- a/driver/contract/bc250_shared_surface.h
++++ b/driver/contract/bc250_shared_surface.h
+@@ -342,6 +342,88 @@ static __inline int Bc250SharedSurfaceDecodeWhy(const void *ResourceData, unsign
+                                           Why);
+ }
+ 
++/* BD-253 / D3D9On12 interop: decodes a bare allocation where the runtime handed no resource record
++ * (ResourceBytes == 0), as D3D9On12, GDI texture swapchains and Qt backing stores do.
++ * Admits a 48-byte BC250_GDI_PRIVATE (GDI texture, Type 1) or a 32-byte BC250_WDDM_ALLOCATION_PRIVATE (LB7A v1). */
++static __inline int Bc250SharedSurfaceDecodeBareAllocation(const void *AllocationData, unsigned int AllocationBytes,
++                                                          BC250_SHARED_SURFACE *Out, const char **Why)
++{
++    BC250_GDI_PRIVATE blob;
++    const AMDGPU_WDDM_SURFACE_FORMAT *row = 0;
++    const char *why = BC250_SHARED_SURFACE_WHY_ARGUMENTS;
++    int status = BC250_SHARED_SURFACE_MALFORMED;
++    unsigned int i;
++    unsigned char *dst;
++
++    dst = (unsigned char *)&blob;
++    for (i = 0; i < (unsigned int)sizeof(blob); ++i)
++        dst[i] = 0;
++
++    for (;;) {
++        if (!Out || !AllocationData)
++            break;
++        why = BC250_SHARED_SURFACE_WHY_ALLOCATION_LENGTH;
++        if (AllocationBytes == (unsigned int)sizeof(BC250_GDI_PRIVATE)) {
++            const unsigned char *src = (const unsigned char *)AllocationData;
++            for (i = 0; i < (unsigned int)sizeof(blob); ++i)
++                dst[i] = src[i];
++            why = BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD;
++            if (blob.Magic != BC250_GDI_PRIVATE_MAGIC || blob.Type != 1ul /* D3DKMDT_GDISURFACE_TEXTURE */ ||
++                blob.Flags || blob.Reserved)
++                break;
++        } else if (AllocationBytes == (unsigned int)sizeof(BC250_WDDM_ALLOCATION_PRIVATE)) {
++            const unsigned char *src = (const unsigned char *)AllocationData;
++            for (i = 0; i < (unsigned int)sizeof(blob.Surface); ++i)
++                dst[i] = src[i];
++        } else {
++            break;
++        }
++
++        why = BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD;
++        if (blob.Surface.Magic != BC250_WDDM_ALLOCATION_PRIVATE_MAGIC || blob.Surface.Version != 1)
++            break;
++
++        why = BC250_SHARED_SURFACE_WHY_FORMAT;
++        row = amdgpu_wddm_surface_admit(amdgpu_wddm_surface_format_by_d3dddi((unsigned int)blob.Surface.Format),
++                                        AMDGPU_WDDM_SURFACE_COMPOSED);
++        if (!row || !row->dxgi) {
++            status = BC250_SHARED_SURFACE_FORMAT;
++            break;
++        }
++
++        why = BC250_SHARED_SURFACE_WHY_EXTENT;
++        if (!blob.Surface.Width || !blob.Surface.Height ||
++            blob.Surface.Width > BC250_SHARED_MAX_EDGE || blob.Surface.Height > BC250_SHARED_MAX_EDGE)
++            break;
++
++        why = BC250_SHARED_SURFACE_WHY_ALLOCATION_GEOMETRY;
++        if (!Bc250SharedSurfaceGeometry(&blob.Surface, row->bytes_per_pixel))
++            break;
++
++        status = BC250_SHARED_SURFACE_OK;
++        why = BC250_SHARED_SURFACE_WHY_OK;
++        break;
++    }
++
++    if (Why)
++        *Why = why;
++    if (status != BC250_SHARED_SURFACE_OK)
++        return status;
++
++    Out->Width = blob.Surface.Width;
++    Out->Height = blob.Surface.Height;
++    Out->Pitch = blob.Surface.Pitch;
++    Out->DxgiFormat = row->dxgi;
++    Out->D3dDdiFormat = blob.Surface.Format;
++    Out->BindFlags = BC250_SHARED_BIND_SHADER_RESOURCE | BC250_SHARED_BIND_RENDER_TARGET;
++    Out->BytesPerPixel = row->bytes_per_pixel;
++    Out->Size = blob.Surface.Size;
++    Out->MiscFlags = 0;
++    Out->Shared = 1;
++    Out->Access = 0;
++    return BC250_SHARED_SURFACE_OK;
++}
++
+ static __inline int Bc250SharedSurfaceDecode(const void *ResourceData, unsigned int ResourceBytes,
+                                              const void *AllocationData, unsigned int AllocationBytes,
+                                              BC250_SHARED_SURFACE *Out)
+diff --git a/driver/contract/test/shared-surface-test.cpp b/driver/contract/test/shared-surface-test.cpp
+index 61c2e0d0aa25f474e0ab5f5a3d27463b2fb5d941..da815bbe8d31dab24b7ab4dd47cdbc0c99ead60d 100644
+--- a/driver/contract/test/shared-surface-test.cpp
++++ b/driver/contract/test/shared-surface-test.cpp
+@@ -423,6 +423,52 @@ int main() {
+         check(composed >= 5 && round_trips >= composed, "every composed row encodes and decodes, with its sRGB view");
+     }
+ 
++    // BD-253 / D3D9On12 bare allocation decode (48-byte GDI1 and 32-byte LB7A v1)
++    {
++        BC250_GDI_PRIVATE gdi{};
++        gdi.Surface.Magic = BC250_WDDM_ALLOCATION_PRIVATE_MAGIC;
++        gdi.Surface.Version = 1;
++        gdi.Surface.Width = 256;
++        gdi.Surface.Height = 254;
++        gdi.Surface.Pitch = 1024;
++        gdi.Surface.Format = 21; // D3DDDIFMT_A8R8G8B8
++        gdi.Surface.Size = 0x40000;
++        gdi.Magic = BC250_GDI_PRIVATE_MAGIC;
++        gdi.Type = 1; // D3DKMDT_GDISURFACE_TEXTURE
++        gdi.Flags = 0;
++        gdi.Reserved = 0;
++
++        BC250_SHARED_SURFACE bare{};
++        const char* why = nullptr;
++        check(Bc250SharedSurfaceDecodeBareAllocation(&gdi, sizeof(gdi), &bare, &why) == BC250_SHARED_SURFACE_OK &&
++                  bare.Width == 256 && bare.Height == 254 && bare.Pitch == 1024 &&
++                  bare.DxgiFormat == 87 /* DXGI_FORMAT_B8G8R8A8_UNORM */ && bare.Shared == 1 &&
++                  (bare.BindFlags & BC250_SHARED_BIND_RENDER_TARGET) &&
++                  (bare.BindFlags & BC250_SHARED_BIND_SHADER_RESOURCE),
++              "bare allocation: 48-byte GDI1 texture decodes with RT and SRV bindings");
++
++        BC250_WDDM_ALLOCATION_PRIVATE lb7a = gdi.Surface;
++        why = nullptr;
++        check(Bc250SharedSurfaceDecodeBareAllocation(&lb7a, sizeof(lb7a), &bare, &why) == BC250_SHARED_SURFACE_OK &&
++                  bare.Width == 256 && bare.Height == 254 && bare.Pitch == 1024 &&
++                  bare.DxgiFormat == 87 /* DXGI_FORMAT_B8G8R8A8_UNORM */,
++              "bare allocation: 32-byte LB7A v1 decodes");
++
++        // Malformed GDI1
++        BC250_GDI_PRIVATE bad_gdi = gdi;
++        bad_gdi.Type = 2; // Staging, not texture
++        check(Bc250SharedSurfaceDecodeBareAllocation(&bad_gdi, sizeof(bad_gdi), &bare, &why) != BC250_SHARED_SURFACE_OK,
++              "bare allocation: non-texture GDI type refused");
++
++        bad_gdi = gdi;
++        bad_gdi.Magic = 0x12345678;
++        check(Bc250SharedSurfaceDecodeBareAllocation(&bad_gdi, sizeof(bad_gdi), &bare, &why) != BC250_SHARED_SURFACE_OK,
++              "bare allocation: bad GDI magic refused");
++
++        check(Bc250SharedSurfaceDecodeBareAllocation(&gdi, sizeof(gdi) - 1, &bare, &why) != BC250_SHARED_SURFACE_OK,
++              "bare allocation: short size refused");
++    }
++
+     // The count the records quote, printed by the thing that knows it. Three documents disagreed about it before
+     // this line existed (44, 48 and 49), because each one was counted by hand (BD-075 review, 2026-10-06).
+     std::printf("%u checks, %u failures\n", checks, failures);
+diff --git a/driver/umd/d3d12/engine-ddi/resources.cpp b/driver/umd/d3d12/engine-ddi/resources.cpp
+index 027226ae4e17eedaa781b9175e35d802c4fe2b49..a1756311daa8f9deb2fa98f88008f35ff7a0c949 100644
+--- a/driver/umd/d3d12/engine-ddi/resources.cpp
++++ b/driver/umd/d3d12/engine-ddi/resources.cpp
+@@ -969,8 +969,12 @@ HRESULT open_shared_surface(DeviceContext* c, const D3D12DDIARG_OPENHEAP_0003* a
+     // 2026-10-06). The strings are the header's literals, so the pointer outlives this call.
+     *why = BC250_SHARED_SURFACE_WHY_ARGUMENTS;
+     BC250_SHARED_SURFACE shared{};
+-    switch (Bc250SharedSurfaceDecodeWhy(args->pPrivateDriverData, args->PrivateDriverDataSize,
+-                                        first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why)) {
++    const int decode_status =
++        args->PrivateDriverDataSize == 0
++            ? Bc250SharedSurfaceDecodeBareAllocation(first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why)
++            : Bc250SharedSurfaceDecodeWhy(args->pPrivateDriverData, args->PrivateDriverDataSize,
++                                         first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why);
++    switch (decode_status) {
+     case BC250_SHARED_SURFACE_OK:
+         break;
+     case BC250_SHARED_SURFACE_FORMAT:

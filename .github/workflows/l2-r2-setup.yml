@@ -1,0 +1,20 @@
+name: L2 R2 offline installer tests
+on:
+  push:
+    branches: [port/l2-39v5]
+    paths: [tools/r2/Setup.cs, tools/r2/admin.manifest, .github/workflows/l2-r2-setup.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: cmd
+        run: |
+          set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          "%CSC%" /nologo /platform:x64 /define:TEST /out:runner.exe tools\r2\Setup.cs || exit /b 1
+          runner.exe || exit /b 1
+          "%CSC%" /nologo /platform:x64 /win32manifest:tools\r2\admin.manifest /out:smoke.exe tools\r2\Setup.cs || exit /b 1
