@@ -1,0 +1,19 @@
+--- a/driver/umd/d3d12/engine-ddi/tests/test-shared-open.cpp
++++ b/driver/umd/d3d12/engine-ddi/tests/test-shared-open.cpp
+@@ -761,12 +761,12 @@
+     };
+     const Refusal refusals[] = {
+         {"a GDI staging surface (type 3)", changed([](BC250_GDI_PRIVATE& b) { b.Type = 3; }), 48,
+-         BC250_SHARED_SURFACE_WHY_BARE_TYPE},
++         BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD},
+         {"a GDI blob with flags", changed([](BC250_GDI_PRIVATE& b) { b.Flags = 1; }), 48,
+-         BC250_SHARED_SURFACE_WHY_BARE_TYPE},
++         BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD},
+         {"a GDI blob without the GDI1 magic", changed([](BC250_GDI_PRIVATE& b) { b.Magic = 0; }), 48,
+-         BC250_SHARED_SURFACE_WHY_BARE_TYPE},
+-        {"a blob of 47 bytes", gdi, 47, BC250_SHARED_SURFACE_WHY_BARE_LENGTH},
++         BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD},
++        {"a blob of 47 bytes", gdi, 47, BC250_SHARED_SURFACE_WHY_ALLOCATION_LENGTH},
+         {"an LB7A v2 blob", changed([](BC250_GDI_PRIVATE& b) { b.Surface.Version = 2; }), 48,
+          BC250_SHARED_SURFACE_WHY_ALLOCATION_RECORD},
+         {"a pitch that does not hold the row", changed([](BC250_GDI_PRIVATE& b) { b.Surface.Pitch = 2048; }), 48,

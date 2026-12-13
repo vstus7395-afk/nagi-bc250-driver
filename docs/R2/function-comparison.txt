@@ -1,0 +1,605 @@
+--- 36/linear_surface_shape
++++ R2/linear_surface_shape
+@@ -1,8 +1,7 @@
+-bool linear_surface_shape(const D3D12_RESOURCE_DESC1& desc, const D3D12DDIARG_CREATERESOURCE_0088& in) noexcept {
+-    const AMDGPU_WDDM_SURFACE_FORMAT* row = composed_format(desc.Format);
++bool linear_surface_shape(const D3D12_RESOURCE_DESC1& desc, const D3D12DDIARG_CREATERESOURCE_0088& in,
++                          const AMDGPU_WDDM_SURFACE_FORMAT* row) noexcept {
+     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !row) return false;
+-    const auto stored = static_cast<DXGI_FORMAT>(row->dxgi);
+-    const auto sibling = static_cast<DXGI_FORMAT>(row->dxgi_srgb);
++    const bool opaque = Bc250SharedSurfaceOpaqueStorage(static_cast<unsigned long>(desc.Format)) != 0;
+     if (!desc.Width || desc.Width > kLinearMaxEdge || !desc.Height || desc.Height > kLinearMaxEdge) return false;
+     if (desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality)
+         return false;
+@@ -12,8 +11,9 @@
+                       D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE))
+         return false;
+     for (UINT i = 0; i < in.NumCastableFormats; ++i) {
+-        const DXGI_FORMAT castable = in.pCastableFormats[i];
+-        if (castable != stored && (sibling == DXGI_FORMAT_UNKNOWN || castable != sibling)) return false;
++        const auto castable = static_cast<unsigned long>(in.pCastableFormats[i]);
++        if (Bc250SharedSurfaceRecordFormat(castable) != row || (Bc250SharedSurfaceOpaqueStorage(castable) != 0) != opaque)
++            return false;
+     }
+     return true;
+ }
+--- 36/query_linear_surface-2
++++ R2/query_linear_surface-2
+@@ -1,3 +1,3 @@
+ HRESULT query_linear_surface(DeviceContext* c, const D3D12_RESOURCE_DESC1& desc, LinearSurface* out) noexcept {
+-    return query_linear_surface(c, desc, composed_format(desc.Format), out);
++    return query_linear_surface(c, desc, shared_record_format(desc.Format), out);
+ }
+--- 36/construct_resource
++++ R2/construct_resource
+@@ -1,11 +1,13 @@
+ void construct_resource(ResourceRecord* r, DeviceContext* c, ID3D12Resource* engine, Backing* b, uint64_t offset,
+                         const D3D12_RESOURCE_DESC1& desc, D3D12DDI_HRTRESOURCE rt, ResourceKind kind,
+-                        DXGI_FORMAT stored_from, UINT castable_count = 0, DXGI_FORMAT* castable = nullptr) noexcept {
++                        DXGI_FORMAT stored_from, UINT castable_count = 0, DXGI_FORMAT* castable = nullptr,
++                        uint64_t alloc_size = 0) noexcept {
+     if (b) backing_acquire(b);                          // a reserved resource has none
+     if (!stored_format(stored_from)) stored_from = DXGI_FORMAT_UNKNOWN;
+     new (r) ResourceRecord{{Tag::Resource, 0, engine, c}, b, offset, desc, rt, kind, kInitNone, nullptr, nullptr,
+                            0, 0, stored_from};
+     r->castable_count = castable ? castable_count : 0;  // the record owns castable (copy_castable)
+     r->castable = castable;
++    r->alloc_size = alloc_size;
+     c->live.fetch_add(1);
+ }
+--- 36/create_heap_and_resource
++++ R2/create_heap_and_resource
+@@ -7,7 +7,36 @@
+         HRESULT hr = to_api_desc(c, *res_desc, desc);
+         if (FAILED(hr)) return hr;
+         if (res_desc->NumCastableFormats && !res_desc->pCastableFormats) return E_INVALIDARG;
+-    }
++        if (cross_adapter::create_refused(desc.Dimension, desc.Layout, desc.Flags)) {
++            log_refusal("cross-adapter: a texture with CROSS_ADAPTER (type %u, %llux%u, mips %u, format %u, layout %u, "
++                        "flags 0x%x) is tier 2, which this driver does not offer; create refused",
++                        static_cast<unsigned>(res_desc->ResourceType), static_cast<unsigned long long>(res_desc->Width),
++                        res_desc->Height, static_cast<unsigned>(res_desc->MipLevels),
++                        static_cast<unsigned>(res_desc->Format), static_cast<unsigned>(res_desc->Layout),
++                        static_cast<unsigned>(res_desc->Flags));
++            return E_INVALIDARG;
++        }
++    }
++    const bool xa_row_major = res_desc && cross_adapter::is_row_major_2d(desc.Dimension, desc.Layout, desc.Flags);
++    const bool xa_std_swz = res_desc && cross_adapter::is_std_swizzle(desc.Dimension, desc.Layout, desc.Flags);
++    const auto place_xa_buffer = [&](Backing* b, uint64_t off, uint64_t bytes, bool allow_uav,
++                                     ID3D12Resource** out) noexcept -> HRESULT {
++        *out = nullptr;
++        D3D12_RESOURCE_DESC1 buf{};
++        buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++        buf.Alignment = 0;
++        buf.Width = bytes;
++        buf.Height = 1;
++        buf.DepthOrArraySize = 1;
++        buf.MipLevels = 1;
++        buf.Format = DXGI_FORMAT_UNKNOWN;
++        buf.SampleDesc = {1, 0};
++        buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        buf.Flags = allow_uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
++        const HRESULT hr = c->device8->CreatePlacedResource1(b->heap, off, &buf, D3D12_RESOURCE_STATE_COMMON, nullptr,
++                                                             __uuidof(ID3D12Resource), reinterpret_cast<void**>(out));
++        return SUCCEEDED(hr) && !*out ? E_UNEXPECTED : hr;
++    };
+     // The record's copy of the castable formats, made first: a failed copy fails the create before any engine object
+     // or backing reference exists. The guard frees it on every return that does not hand it to construct_resource.
+     struct CastableCopy {
+@@ -30,28 +59,125 @@
+             // Reserved: no heap and no base resource (engine-ddi.h, "Reserved resources"). No memory is allocated.
+             // Tight ROW_MAJOR reserved buffers are valid. Swizzled tight layouts
+             // have already been rejected by to_api_desc; the engine owns sparse sizing.
++            struct ReserveCall {
++                DeviceContext* c;
++                const D3D12_RESOURCE_DESC1* desc;
++                D3D12DDI_BARRIER_LAYOUT layout;
++                const D3D12DDI_CLEAR_VALUES* clear;
++                UINT castable_count;
++                const DXGI_FORMAT* castable;
++                ID3D12Resource** out;
++                static HRESULT APIENTRY run(void* ctx) {
++                    auto* call = static_cast<ReserveCall*>(ctx);
++                    return reserve(call->c, *call->desc, call->layout, call->clear, call->castable_count,
++                                   call->castable, call->out);
++                }
++            };
+             ID3D12Resource* engine = nullptr;
+-            HRESULT hr = reserve(c, desc, res_desc->InitialBarrierLayout, clear, res_desc->NumCastableFormats,
+-                                 res_desc->pCastableFormats, &engine);
++            ReserveCall call{c, &desc, res_desc->InitialBarrierLayout, clear, res_desc->NumCastableFormats,
++                             res_desc->pCastableFormats, &engine};
++            InternalCapturedAllocation reserved_allocs[kMaxCapturedAllocations]{};
++            uint32_t reserved_alloc_count = 0;
++            HRESULT hr = capture_internal_allocations(c, ReserveCall::run, &call, reserved_allocs,
++                                                      kMaxCapturedAllocations, &reserved_alloc_count);
+             log_untiled_reserved(c, desc, hr);
+             if (FAILED(hr)) return hr;
+-            construct_resource(static_cast<ResourceRecord*>(hres.pDrvPrivate), c, engine, nullptr, 0, desc, rt,
+-                               ResourceKind::Reserved, res_desc->Format, res_desc->NumCastableFormats, owned.take());
++            uint64_t reserved_size = 0;
++            if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
++                const D3D12_RESOURCE_ALLOCATION_INFO info =
++                    engine_allocation_info(c, desc, desc.Alignment, res_desc->NumCastableFormats,
++                                           res_desc->pCastableFormats);
++                if (info.SizeInBytes != UINT64_MAX && info.SizeInBytes > 0) {
++                    reserved_size = info.SizeInBytes;
++                } else if (desc.Width > 0 && desc.Width <= UINT64_MAX - 65535ull) {
++                    reserved_size = (desc.Width + 65535ull) & ~65535ull;
++                }
++            }
++            auto* record = static_cast<ResourceRecord*>(hres.pDrvPrivate);
++            construct_resource(record, c, engine, nullptr, 0, desc, rt,
++                               ResourceKind::Reserved, res_desc->Format, res_desc->NumCastableFormats, owned.take(),
++                               reserved_size);
++            record->reserved_alloc_count = reserved_alloc_count;
++            for (uint32_t i = 0; i < reserved_alloc_count; ++i) record->reserved_allocs[i] = reserved_allocs[i];
+             return S_OK;
+         }
+         if (!base->backing) return E_INVALIDARG;        // a reserved resource names no heap memory
+-        if (base->backing->linear) {
++        if (base->backing->linear || base->backing->engine_layout) {
+             log_line("placed: the base is a linear surface, its memory holds that image alone");
++            return E_INVALIDARG;
++        }
++        // An opened resource's memory is borrowed and holds the creator's resource alone unless the opened heap
++        // explicitly admits placed resources (ExistingHeap or cross-adapter heap).
++        if (base->backing->adopted && !base->backing->placeable) {
++            log_line("placed: the base is an opened shared resource, its memory holds that resource alone");
+             return E_INVALIDARG;
+         }
+         const uint64_t offset = base->offset + res_desc->ReuseBufferGPUVA.BaseAddress.UMD.Offset;
+         if (offset < base->offset) return E_INVALIDARG;
+         ID3D12Resource* engine = nullptr;
++        if (xa_row_major) {
++            cross_adapter::RowMajorLayout rm{};
++            if (!cross_adapter::compute_row_major_2d(desc, res_desc->pRowMajorLayout, &rm)) return E_INVALIDARG;
++            if (!(base->backing->desc.Flags & category_of(desc))) return E_INVALIDARG;
++            if ((offset % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) != 0 || offset > base->backing->desc.ByteSize ||
++                rm.alloc_size > base->backing->desc.ByteSize - offset)
++                return E_INVALIDARG;
++            const HRESULT hr = place_xa_buffer(base->backing, offset, rm.alloc_size, false, &engine);
++            if (FAILED(hr)) return hr;
++            auto* record = static_cast<ResourceRecord*>(hres.pDrvPrivate);
++            construct_resource(record, c, engine, base->backing, offset, desc, rt, ResourceKind::Placed,
++                               res_desc->Format, res_desc->NumCastableFormats, owned.take(),
++                               clamp_placed_size(base->backing, offset, rm.alloc_size));
++            record->xa_emulation = static_cast<uint32_t>(cross_adapter::Emulation::RowMajor2D);
++            record->xa_row_pitch = rm.row_pitch;
++            record->xa_alloc_size = rm.alloc_size;
++            return S_OK;
++        }
++        if (xa_std_swz) {
++            uint64_t total_size = 0;
++            if (!cross_adapter::std_swizzle_layout(desc, 0, nullptr, &total_size)) return E_INVALIDARG;
++            if (!(base->backing->desc.Flags & category_of(desc))) return E_INVALIDARG;
++            if ((offset % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) != 0 || offset > base->backing->desc.ByteSize ||
++                total_size > base->backing->desc.ByteSize - offset)
++                return E_INVALIDARG;
++            const HRESULT hr = place_xa_buffer(base->backing, offset, total_size, true, &engine);
++            if (FAILED(hr)) return hr;
++            auto* record = static_cast<ResourceRecord*>(hres.pDrvPrivate);
++            construct_resource(record, c, engine, base->backing, offset, desc, rt, ResourceKind::Placed,
++                               res_desc->Format, res_desc->NumCastableFormats, owned.take(),
++                               clamp_placed_size(base->backing, offset, total_size));
++            record->xa_emulation = static_cast<uint32_t>(cross_adapter::Emulation::StdSwizzle64KB);
++            record->xa_alloc_size = total_size;
++            return S_OK;
++        }
++        if (base->backing->adopted && base->backing->placeable && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
++            if (!(base->backing->desc.Flags & D3D12DDI_HEAP_FLAG_BUFFERS)) return E_INVALIDARG;
++            const uint64_t req_align =
++                tight::enabled(desc) ? std::max<uint64_t>(desc.Alignment, 4096)
++                                     : uint64_t{D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
++            if (!desc.Width || (offset % req_align) != 0 || offset > base->backing->desc.ByteSize ||
++                desc.Width > base->backing->desc.ByteSize - offset)
++                return E_INVALIDARG;
++            D3D12_RESOURCE_DESC1 engine_desc = desc;
++            engine_desc.Alignment = 0;
++            engine_desc.Flags = cross_adapter::engine_create_flags(desc.Dimension, desc.Flags);
++            const HRESULT hr = c->device8->CreatePlacedResource1(
++                base->backing->heap, offset, &engine_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
++                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&engine));
++            if (FAILED(hr)) return hr;
++            if (!engine) return E_UNEXPECTED;
++            construct_resource(static_cast<ResourceRecord*>(hres.pDrvPrivate), c, engine, base->backing, offset, desc,
++                               rt, ResourceKind::Placed, res_desc->Format, res_desc->NumCastableFormats, owned.take(),
++                               clamp_placed_size(base->backing, offset, desc.Width));
++            return S_OK;
++        }
++        uint64_t placed_size = 0;
+         HRESULT hr = place(c, base->backing, offset, desc, res_desc->InitialBarrierLayout, clear,
+-                           res_desc->NumCastableFormats, res_desc->pCastableFormats, &engine);
++                           res_desc->NumCastableFormats, res_desc->pCastableFormats, &engine, &placed_size);
+         if (FAILED(hr)) return hr;
+         construct_resource(static_cast<ResourceRecord*>(hres.pDrvPrivate), c, engine, base->backing, offset, desc, rt,
+-                           ResourceKind::Placed, res_desc->Format, res_desc->NumCastableFormats, owned.take());
++                           ResourceKind::Placed, res_desc->Format, res_desc->NumCastableFormats, owned.take(),
++                           clamp_placed_size(base->backing, offset, placed_size));
+         return S_OK;
+     }
+     if (!hheap.pDrvPrivate) return E_INVALIDARG;
+@@ -61,18 +187,69 @@
+     heap_desc = &sized;
+     uint64_t need = 0, align = 0;
+     LinearSurface surface{};
++    EngineLayoutImage engine_queried;
++    BC250_SHARED_RESOURCE engine_record{};
++    bool engine_layout = false;
++    cross_adapter::RowMajorLayout xa_rm{};
++    const bool xa_emulated = xa_row_major || xa_std_swz;
+     // The linear primary: a failure of the query fails the create, no other tiling takes its place.
+-    bool linear = res_desc && c->mode == MemoryMode::RuntimeBacked &&
++    bool linear = res_desc && !xa_emulated && c->mode == MemoryMode::RuntimeBacked &&
+                   (sized.Flags & D3D12DDI_HEAP_FLAG_PRIMARY) &&
+                   sized.CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
+-                  linear_surface_shape(desc, *res_desc);
++                  linear_surface_shape(desc, *res_desc, composed_format(desc.Format));
+     // BD-075, BD-217: allow the shell to select shared-capable storage for this
+     // envelope. The first request has no linear layout; kShareRequired asks for it.
+-    const bool shareable = res_desc && !linear && c->mode == MemoryMode::RuntimeBacked &&
++    const bool shareable = res_desc && !linear && !xa_emulated && c->mode == MemoryMode::RuntimeBacked &&
+                            shared_surface_shape(sized, desc, *res_desc);
++    // BD-435: a simultaneous-access 2D texture outside the LB7A shared surface envelope uses the ENGINE LAYOUT form
++    // (S26R + BC2A, BD-373) when the engine has a linear image for it (ABI 1.11 V15) and the device identity is known.
++    // A shape the engine cannot make linear (for example a block-compressed format) falls back to the ordinary
++    // OPTIMAL create and logs the hint line below.
++    if (res_desc && !linear && !shareable && !xa_emulated && c->mode == MemoryMode::RuntimeBacked && sized.ByteSize &&
++        engine_layout_texture_shape(c, sized, desc, *res_desc)) {
++        const D3D12_RESOURCE_DESC1 d = linear_desc(desc);
++        EngineLinearImage image{};
++        if (SUCCEEDED(query_engine_layout_image(c, d, &engine_queried, &image)) &&
++            creator_texture_record(d, engine_layout_texture_binds(res_desc->Flags), c->identity, image,
++                                   &engine_record)) {
++            const uint64_t el_align = std::max<uint64_t>(kLinearPage, engine_queried.info.MemoryAlignment);
++            if (el_align <= BC250_SHARED_RESOURCE_MAX_ALIGNMENT &&
++                engine_queried.info.MemorySize <= BC250_SR_MEMORY_MAX) {
++                const uint64_t el_need = (engine_queried.info.MemorySize + el_align - 1) & ~(el_align - 1);
++                if (el_need >= engine_queried.info.MemorySize && el_need <= BC250_SR_MEMORY_MAX) {
++                    engine_layout = true;
++                    need = el_need;
++                    align = el_align;
++                }
++            }
++        }
++    }
++    // BD-408: the DDI does not say that a create is shared, so a shared texture outside both envelopes gets an
++    // ordinary allocation with no record, and only its open fails, in this process or in another one. The closest
++    // signal the DDI gives is simultaneous access: the D3D12 translation layer (D3D9On12, D3D11On12) asks for it on
++    // every shared resource it creates (D3D12TranslationLayer Resource.cpp, the compatibility create). Such a
++    // texture outside both envelopes gets one line, under the refusal budget, so that the next unshareable shape is
++    // visible at its create. The line is a hint, not a refusal: the create continues unchanged.
++    if (res_desc && !linear && !shareable && !engine_layout && !xa_emulated && c->mode == MemoryMode::RuntimeBacked &&
++        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
++        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
++        log_refusal("shared surface: a texture with simultaneous access is outside the shared surface envelope; if it "
++                    "is shared, no opener can read it (format %d, %llux%u, %u mips, %u slices, %u samples, %u castable "
++                    "formats, heap pool %u, cpu page %u, heap flags 0x%x)",
++                    static_cast<int>(desc.Format), static_cast<unsigned long long>(desc.Width), desc.Height,
++                    static_cast<unsigned>(desc.MipLevels), static_cast<unsigned>(desc.DepthOrArraySize),
++                    desc.SampleDesc.Count, res_desc->NumCastableFormats, static_cast<unsigned>(sized.MemoryPool),
++                    static_cast<unsigned>(sized.CPUPageProperty), static_cast<unsigned>(sized.Flags));
+     if (res_desc) {
+         if (!(sized.Flags & category_of(desc))) return E_INVALIDARG;
+-        if (linear) {
++        if (xa_row_major) {
++            if (!cross_adapter::compute_row_major_2d(desc, res_desc->pRowMajorLayout, &xa_rm)) return E_INVALIDARG;
++            need = xa_rm.alloc_size;
++            align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++        } else if (xa_std_swz) {
++            if (!cross_adapter::std_swizzle_layout(desc, 0, nullptr, &need)) return E_INVALIDARG;
++            align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++        } else if (linear) {
+             const HRESULT query = query_linear_surface(c, desc, &surface);
+             if (FAILED(query)) return query;
+             need = surface.backing_size;
+@@ -80,6 +257,11 @@
+             if (sized.ByteSize != kSizeOfResource && sized.ByteSize < need)
+                 log_line("linear surface: the heap has %llu bytes, the surface needs %llu",
+                          static_cast<unsigned long long>(sized.ByteSize), static_cast<unsigned long long>(need));
++        } else if (engine_layout) {
++            // The runtime sized the heap from the tiled query, so the heap becomes this linear image's backing,
++            // exactly as a shared surface retry does.
++            sized.ByteSize = need;
++            sized.Alignment = 0;
+         } else {
+             // A heap alignment below the default is the small placement alignment the resource was granted: its
+             // size is the one for that alignment (a 16 KB texture in a 16 KB heap), and place() picks it again.
+@@ -142,7 +324,17 @@
+     D3D12_HEAP_DESC hd{};
+     HRESULT hr = heap_desc_of(sized, hd);
+     if (FAILED(hr)) return hr;
+-    if (linear) narrow_heap_to_image(hd);
++    if (linear || engine_layout) narrow_heap_to_image(hd);
++    if (xa_emulated) {
++        // Dedicated cross-adapter emulated textures are backed by a single placed BUFFER on this heap.
++        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
++    } else if (!res_desc && (sized.Flags & D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE) &&
++               (hd.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS)) {
++        // Standalone cross-adapter heaps must allow placed BUFFERs even when the runtime advertised
++        // NON_RT_DS_TEXTURES; clear all three deny bits rather than leaving a single invalid deny bit.
++        hd.Flags &= ~(D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES |
++                      D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES);
++    }
+ 
+     ID3D12Heap* heap = nullptr;
+     ImportedMemory memory{};
+@@ -155,7 +347,8 @@
+             request.size = sizeof(MemoryRequest);
+             request.flags = (res_desc ? kMemoryDedicated : 0u) |
+                             ((sized.Flags & D3D12DDI_HEAP_FLAG_PRIMARY) ? kMemoryPrimary : 0u) |
+-                            (share ? kMemoryShareable : 0u);
++                            (share ? kMemoryShareable : 0u) |
++                            (xa_emulated ? kMemoryCrossAdapter : 0u);
+             request.rt_owner = rt;
+             request.heap = heap_desc;
+             request.resource = res_desc;
+@@ -168,10 +361,20 @@
+                 request.memory_type_bits = surface.info.MemoryTypeBits;
+                 request.surface_row_pitch = static_cast<uint32_t>(surface.info.RowPitch);
+                 request.surface_layout_size = surface.info.LayoutSize;
++            } else if (engine_layout) {
++                request.flags = kMemoryDedicated | kMemoryEngineLayout;
++                request.alignment = align;
++                request.memory_type_bits = engine_queried.info.MemoryTypeBits;
++                request.engine_layout_record = &engine_record;
++                request.engine_layout_bytes = sizeof(engine_record);
++            } else if (xa_emulated) {
++                request.surface_row_pitch = xa_row_major ? xa_rm.row_pitch : 0u;
++                request.surface_layout_size = need;
+             }
+             return request;
+         };
+-        hr = import_memory(c, build_request(shareable), &memory);
++        MemoryRequest request = build_request(shareable);
++        hr = import_memory(c, request, &memory);
+         if (hr == kShareRequired) {
+             // BD-075, BD-217: the shell requests a shared-capable surface before
+             // allocating. Obtain the actual linear layout before the retry.
+@@ -205,7 +408,8 @@
+             hr = heap_desc_of(sized, hd);
+             if (FAILED(hr)) return hr;
+             narrow_heap_to_image(hd);
+-            hr = import_memory(c, build_request(true), &memory);
++            request = build_request(true);
++            hr = import_memory(c, request, &memory);
+         }
+         if (FAILED(hr)) {
+             // BD-101. The code this slot reports to the runtime is clamped to E_OUTOFMEMORY, because a create
+@@ -214,18 +418,12 @@
+             // removed reason to DXGI_ERROR_DRIVER_INTERNAL_ERROR (windows-driver-docs display
+             // handling-errors.md; measured on this slot in BD-075, where E_NOTIMPL cost the device in all 13
+             // shared-resource cells). Passing an argument refusal through as E_INVALIDARG would therefore turn
+-            // a failed create into a lost device, which is worse than the wrong code. So the line is the place
+-            // that must not mislead, and it says which of the two this was: two lab sessions read
+-            // "0x8007000e, out of memory" for a 4 MiB alignment refusal with 8 GB free. The shell's own
+-            // "heap import refused" line of the same call names the stage that declined.
+-            const bool argument = hr == E_INVALIDARG || hr == E_NOTIMPL;
+-            log_refusal("heap: the shell refused the memory request: %08lx%s; it is reported as %08lx, the only "
+-                        "code this slot may report (%llu bytes, alignment %llu, heap flags 0x%x)",
+-                        static_cast<unsigned long>(hr),
+-                        argument ? " - an argument refusal, not a memory shortage" : "",
+-                        static_cast<unsigned long>(admitted_create_failure(hr)),
+-                        static_cast<unsigned long long>(hd.SizeInBytes),
+-                        static_cast<unsigned long long>(hd.Alignment), static_cast<unsigned>(hd.Flags));
++            // a failed create into a lost device, which is worse than the wrong code. The line says which of the
++            // two this was (memory_refusal_text), for the request the shell refused; the shell's own "heap import
++            // refused" line of the same call names the stage that declined.
++            char text[400];
++            memory_refusal_text(text, sizeof(text), hr, request);
++            log_refusal("%s", text);
+             return hr;
+         }
+         hr = engine_heap_from_memory(c, hd, memory, &heap);
+@@ -257,12 +455,20 @@
+     b->memory = memory;
+     b->dedicated = res_desc != nullptr;
+     b->linear = linear;
++    b->engine_layout = engine_layout;
+ 
+     ID3D12Resource* engine = nullptr;
+     if (res_desc) {
+-        hr = linear ? place_linear(c, b, desc, res_desc->InitialBarrierLayout, clear, surface, &engine)
+-                    : place(c, b, 0, desc, res_desc->InitialBarrierLayout, clear, res_desc->NumCastableFormats,
+-                            res_desc->pCastableFormats, &engine);
++        if (xa_emulated) {
++            hr = place_xa_buffer(b, 0, need, xa_std_swz, &engine);
++        } else {
++            hr = linear ? place_linear(c, b, desc, res_desc->InitialBarrierLayout, clear, surface, &engine)
++                 : engine_layout
++                     ? place_engine_layout_image_initial(c, b, linear_desc(desc), res_desc->InitialBarrierLayout, clear,
++                                                         engine_queried, &engine)
++                     : place(c, b, 0, desc, res_desc->InitialBarrierLayout, clear, res_desc->NumCastableFormats,
++                             res_desc->pCastableFormats, &engine);
++        }
+         if (FAILED(hr)) {
+             backing_release(b);
+             return hr;
+@@ -274,14 +480,22 @@
+     if (res_desc) {
+         auto* record = static_cast<ResourceRecord*>(hres.pDrvPrivate);
+         construct_resource(record, c, engine, b, 0, desc, rt, ResourceKind::Committed, res_desc->Format,
+-                           res_desc->NumCastableFormats, owned.take());
++                           res_desc->NumCastableFormats, owned.take(),
++                           b->imported ? b->memory.byte_size : b->desc.ByteSize);
+         if (linear) {
+             record->linear_row_pitch = static_cast<uint32_t>(surface.info.RowPitch);
+             record->linear_size = surface.backing_size;
++        } else if (xa_row_major) {
++            record->xa_emulation = static_cast<uint32_t>(cross_adapter::Emulation::RowMajor2D);
++            record->xa_row_pitch = xa_rm.row_pitch;
++            record->xa_alloc_size = xa_rm.alloc_size;
++        } else if (xa_std_swz) {
++            record->xa_emulation = static_cast<uint32_t>(cross_adapter::Emulation::StdSwizzle64KB);
++            record->xa_alloc_size = need;
+         }
+         // A committed render target or depth-stencil texture starts in VK_IMAGE_LAYOUT_UNDEFINED: engine-ddi
+         // discards it before any work of the device runs (queue.cpp, INTEGRATION.md "Committed render targets").
+-        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
++        if (!xa_emulated && desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+             (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+             queue_initialization(c, record);
+     }
+--- 36/create_heap_and_resource_slot
++++ R2/create_heap_and_resource_slot
+@@ -25,8 +25,7 @@
+         // shape the runtime uses for which API call is otherwise unlogged (engine-ddi.h).
+         const D3D12DDIARG_CREATEHEAP_0001 h = heap_desc ? *heap_desc : D3D12DDIARG_CREATEHEAP_0001{};
+         const D3D12DDIARG_CREATERESOURCE_0088* r = res_desc;
+-        bc250_allocdiag::memory_snapshot();
+-        bc250_allocdiag::emit(bc250_allocdiag::Channel::Resource, "CreateHeapAndResource: %08lx reported as %08lx; heap description %s (%llu bytes, "
++        log_refusal("CreateHeapAndResource: %08lx reported as %08lx; heap description %s (%llu bytes, "
+                     "alignment %llu, flags 0x%x, "
+                     "pool %u, cpu page %u), heap handle %s; resource description %s (type %u, %llux%u, depth %u, "
+                     "mips %u, format %u, samples %u, layout %u, flags 0x%x, castable %u), base resource %s, "
+--- 36/opened_desc
++++ R2/opened_desc
+@@ -9,11 +9,6 @@
+     desc.Format = static_cast<DXGI_FORMAT>(surface.DxgiFormat);
+     desc.SampleDesc = {1, 0};
+     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+-    if (surface.BindFlags & BC250_SHARED_BIND_RENDER_TARGET) desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+-    if (surface.BindFlags & BC250_SHARED_BIND_UNORDERED_ACCESS)
+-        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+-    if (!(surface.BindFlags & BC250_SHARED_BIND_SHADER_RESOURCE))
+-        desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
++    desc.Flags = opened_resource_flags(static_cast<uint32_t>(surface.BindFlags), false);
+     return desc;
+ }
+--- 36/open_shared_surface
++++ R2/open_shared_surface
+@@ -1,25 +1,26 @@
+ HRESULT open_shared_surface(DeviceContext* c, const D3D12DDIARG_OPENHEAP_0003* args, D3D12DDI_HHEAP hheap,
+                             D3D12DDI_HRTRESOURCE rt, D3D12DDI_HRESOURCE hres, const char** why) noexcept {
+     *why = "arguments";
+-    if (!c || !args || !hheap.pDrvPrivate || !hres.pDrvPrivate) return E_INVALIDARG;
+-    if (c->mode != MemoryMode::RuntimeBacked) return E_NOTIMPL;
+-    if (args->NumAllocations != 1 || !args->pOpenAllocationInfo) return E_INVALIDARG;
+-    const D3DDDI_OPENALLOCATIONINFO& first = args->pOpenAllocationInfo[0];
+-    if (!first.hAllocation) return E_INVALIDARG;
+-    if (c->lost()) return DXGI_ERROR_DEVICE_REMOVED;
++    const D3DDDI_OPENALLOCATIONINFO* allocation = nullptr;
++    HRESULT hr = open_arguments(c, args, hheap, hres, &allocation);
++    if (FAILED(hr)) return hr;
++    const D3DDDI_OPENALLOCATIONINFO& first = *allocation;
+ 
+     // The decoder names the check it decided at, and *why is that name: "record" alone covered seventeen checks, and
+     // the three cross-API failures of round 1 all declined here. The refusal line below already printed the record's
+     // own length and version, so the name puts the reason first rather than adding information (BD-075 round 2,
+     // 2026-10-06). The strings are the header's literals, so the pointer outlives this call.
++    // BD-408: an empty resource record means that the creator of the allocation gave the runtime none, and then the
++    // LB7A blob is the whole description. A D3D9On12 windowed Present opens such a surface: a standard GDI texture
++    // that the kernel driver described (48 bytes, LB7A and GDI1). The strict decode declined it at "record length".
+     *why = BC250_SHARED_SURFACE_WHY_ARGUMENTS;
+     BC250_SHARED_SURFACE shared{};
+-    const int decode_status =
+-        args->PrivateDriverDataSize == 0
+-            ? Bc250SharedSurfaceDecodeBareAllocation(first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why)
+-            : Bc250SharedSurfaceDecodeWhy(args->pPrivateDriverData, args->PrivateDriverDataSize,
+-                                         first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why);
+-    switch (decode_status) {
++    const bool bare = args->PrivateDriverDataSize == 0;
++    const int decoded =
++        bare ? Bc250SharedSurfaceDecodeBareAllocation(first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why)
++             : Bc250SharedSurfaceDecodeWhy(args->pPrivateDriverData, args->PrivateDriverDataSize,
++                                           first.pPrivateDriverData, first.PrivateDriverDataSize, &shared, why);
++    switch (decoded) {
+     case BC250_SHARED_SURFACE_OK:
+         break;
+     case BC250_SHARED_SURFACE_FORMAT:
+@@ -37,7 +38,7 @@
+     *why = "engine image";
+     const D3D12_RESOURCE_DESC1 desc = opened_desc(shared);
+     LinearSurface surface{};
+-    HRESULT hr = query_linear_surface(c, desc, &surface);
++    hr = query_linear_surface(c, desc, &surface);
+     if (FAILED(hr)) return hr;
+     // The layout agreement, checked and not assumed: two drivers that compute different addresses from the same
+     // bytes produce silent corruption, which is worse than a refusal. The producer is usually the same RADV build
+@@ -58,7 +59,7 @@
+     const bool first_rounded_open = layout_fits && surface.backing_size > shared.Size &&
+         !rounded_open_logged.exchange(true, std::memory_order_relaxed);
+     if (!layout_fits || first_rounded_open) {
+-        log_refusal("shared open: layout %s for %llux%u format %u: engine pitch %llu, backing %llu; record pitch %lu, "
++        log_refusal("L2-R2 shared open: layout %s for %llux%u format %u: engine pitch %llu, backing %llu; record pitch %lu, "
+                     "logical bytes %llu, page-rounded allocation %llu, memory %llu, alignment %llu",
+                     layout_fits ? "accepted (page rounding)" : "refused",
+                     static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<unsigned>(desc.Format),
+@@ -132,9 +133,15 @@
+     new (hheap.pDrvPrivate) HeapRecord{{Tag::Heap, 0, heap, c}, b};
+     c->live.fetch_add(1);
+     auto* record = static_cast<ResourceRecord*>(hres.pDrvPrivate);
+-    construct_resource(record, c, engine, b, 0, desc, rt, ResourceKind::Opened, desc.Format);
++    construct_resource(record, c, engine, b, 0, desc, rt, ResourceKind::Opened, desc.Format, 0, nullptr,
++                       b->memory.byte_size);
+     record->linear_row_pitch = static_cast<uint32_t>(surface.info.RowPitch);
+     record->linear_size = surface.backing_size;
++    static LogOnce first_bare_open, first_pair_open;
++    if ((bare ? first_bare_open : first_pair_open).first())
++        log_refusal("L2-R2 open OK bare=%u %lux%lu pitch=%lu logical=%llu backing=%llu", unsigned(bare),
++                    shared.Width, shared.Height, shared.Pitch, static_cast<unsigned long long>(shared.Size),
++                    static_cast<unsigned long long>(surface.backing_size));
+     // No render-target initialisation: the surface already holds its creator's content, and a discard here would
+     // throw away the very pixels the application opened it for.
+     *why = "";
+--- 36/open_heap_and_resource
++++ R2/open_heap_and_resource
+@@ -10,7 +10,44 @@
+     }
+     if (SUCCEEDED(hr)) {
+         c->retire_at_resource();
+-        hr = open_shared_surface(c, args, hheap, rt, hres, &why);
++        const D3DDDI_OPENALLOCATIONINFO* first =
++            args && args->NumAllocations == 1 && args->pOpenAllocationInfo ? &args->pOpenAllocationInfo[0] : nullptr;
++        BC250_GDI_PRIVATE gdi{};
++        bc250_umd_alloc_private bc2a{};
++        BC250_SURFACE_RESOURCE_PRIVATE e26r{};
++        // By the magic of the resource/allocation record, before any decoder: ENGINE LAYOUT (S26R), ExistingHeap /
++        // cross-adapter GDI 7/8, bare BC2A cross-adapter heap, E26R cross-adapter surface, then LINEAR SURFACE.
++        if (args && is_engine_layout_record(args->pPrivateDriverData, args->PrivateDriverDataSize)) {
++            hr = open_engine_layout(c, args, hheap, rt, hres, &why);
++        } else if (args && args->PrivateDriverDataSize == 0 && is_cross_adapter_gdi_blob(first, &gdi)) {
++            hr = (gdi.Surface.Format == 0 && gdi.Surface.Height == 1)
++                     ? open_existing_heap(c, args, hheap, rt, hres, gdi, &why)
++                     : open_cross_adapter_texture(c, args, hheap, rt, hres, gdi.Surface, DXGI_FORMAT_UNKNOWN,
++                                                  gdi.Type == BC250_GDISURFACE_TEXTURE_CPUVISIBLE_CROSSADAPTER, &why);
++        } else if (args && args->PrivateDriverDataSize == 0 && is_cross_adapter_bc2a_blob(first, &bc2a)) {
++            hr = open_cross_adapter_heap(c, args, hheap, rt, hres, bc2a, &why);
++        } else if (is_cross_adapter_e26r_record(args, &e26r) && first && first->pPrivateDriverData &&
++                   first->PrivateDriverDataSize == sizeof(BC250_WDDM_ALLOCATION_PRIVATE)) {
++            BC250_WDDM_ALLOCATION_PRIVATE surf{};
++            std::memcpy(&surf, first->pPrivateDriverData, sizeof(surf));
++            int shared = 0, cached = 0;
++            if (Bc250SurfaceResourcePolicy(&e26r, sizeof(e26r), &shared, &cached) && shared &&
++                surf.Magic == BC250_WDDM_ALLOCATION_PRIVATE_MAGIC && surf.Version == 1 &&
++                surf.Width == e26r.Width && surf.Height == e26r.Height &&
++                e26r.MipLevels == 1 && e26r.ArraySize == 1 && e26r.SampleCount == 1 && !e26r.SampleQuality &&
++                e26r.Usage == BC250_SHARED_USAGE_DEFAULT && !e26r.CpuAccessFlags &&
++                e26r.TextureLayout == BC250_SHARED_LAYOUT_UNDEFINED &&
++                (e26r.BindFlags & ~BC250_SHARED_BIND_MASK) == 0 && (e26r.MiscFlags & ~BC250_SHARED_MISC_MASK) == 0 &&
++                e26r.Format != DXGI_FORMAT_UNKNOWN) {
++                hr = open_cross_adapter_texture(c, args, hheap, rt, hres, surf, static_cast<DXGI_FORMAT>(e26r.Format),
++                                                false, &why);
++            } else {
++                why = "cross-adapter record";
++                hr = E_INVALIDARG;
++            }
++        } else {
++            hr = open_shared_surface(c, args, hheap, rt, hres, &why);
++        }
+     }
+     if (SUCCEEDED(hr)) return hr;
+     // Same rule as the create slot: the open of a shared handle fails, the device lives (BD-075).
+--- 36/destroy_heap_and_resource
++++ R2/destroy_heap_and_resource
+@@ -17,6 +17,7 @@
+             free_castable(r->castable);
+             r->castable = nullptr;
+             r->castable_count = 0;
++            r->reserved_alloc_count = 0;
+             poison(r->h);
+             c->live.fetch_sub(1);
+             if (b) backing_release(b);

@@ -29,6 +29,20 @@ int test(){
  a.NumAllocations=2;if(!attempt())return 110;a.NumAllocations=1;
  if(!open_heap_and_resource(&c,&a,h,{},h,h))return 111;
  a.PrivateDriverDataSize=1;if(!attempt())return 112;
+ // GDI texture from the upstream example. Model the KMD page end and one extra page.
+ a.PrivateDriverDataSize=0;a.pPrivateDriverData=nullptr;
+ blob.Surface.Width=624;blob.Surface.Height=441;blob.Surface.Pitch=pitch=2560;
+ blob.Surface.Size=1136640;backing=1138688;
+ if((attempt()==0)!=((mask&8)!=0))return 113;
+ backing+=4096;if(!attempt())return 114;
+ blob.Surface.Width=1383;blob.Surface.Height=836;blob.Surface.Pitch=pitch=5632;
+ blob.Surface.Size=4708352;backing=4710400;
+ if((attempt()==0)!=((mask&8)!=0))return 115;
+ blob.Surface.Version=2;if(!attempt())return 116;blob.Surface.Version=1;
+ blob.Flags=1;if(!attempt())return 117;blob.Flags=0;
+ blob.Reserved=1;if(!attempt())return 118;blob.Reserved=0;
+ blob.Surface.Magic=0;if(!attempt())return 119;blob.Surface.Magic=0x4137424C;
+ blob.Surface.Width=0;if(!attempt())return 120;
  return mask;
 }
 extern "C" void _start(){int r=test();asm volatile("int $0x80"::"a"(1),"b"(r));}
