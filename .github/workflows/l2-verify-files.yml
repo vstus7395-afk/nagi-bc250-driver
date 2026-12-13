@@ -1,0 +1,38 @@
+name: Verify BC250 read-only hash comparison
+on:
+  push:
+    branches: [port/l2-39v5]
+    paths: [.github/workflows/l2-verify-files.yml, 'tools/verify39/**']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: powershell
+        name: Windows PowerShell 5.1 parser and audit against the official archive
+        run: |
+          $ErrorActionPreference='Stop'
+          $script = (Get-Content tools/verify39/BC250-VERIFY.txt -Raw)
+          $block = [scriptblock]::Create($script)
+          & $block
+          $url='https://github.com/D-Ogi/amdgpu-wddm/releases/download/v0.7.216.117-tester.39v5/amdgpu-wddm-tester-0.7.216.117-tester.39v5.zip'
+          curl.exe -fLsS -o original.zip $url
+          if ($LASTEXITCODE) {throw 'download failed'}
+          if ((Get-FileHash original.zip).Hash -ne 'e177ac16408591f0ca7b13a5148693f3f3710ae019eb76f70eedd6bebe02d19c') {throw 'archive mismatch'}
+          Expand-Archive original.zip -DestinationPath fixture
+          $dir = (Get-ChildItem fixture -Filter bc250kmd.inf -Recurse -File | Select-Object -First 1).DirectoryName
+          if (!$dir -or !$dir.StartsWith("$pwd\fixture\")) {throw 'No fixture'}
+          $fixture = [scriptblock]::Create(($script -replace '(?m)^\$known = .*$', '$known = $dir'))
+          $results = @(& $fixture)
+          $results
+          if ($results -notcontains 'MATCHED 32/32 reference files') {throw 'Expected clean driver'}
+          $target=Join-Path $dir 'wow64\d3d12\amdgpu_wddm_d3d1232.dll'
+          Set-Content -LiteralPath $target -Value 'Test only' -Encoding Ascii
+          $results = @(& $fixture)
+          $results
+          if ($results -notcontains 'MATCHED 31/32 reference files' -or !($results -like 'DIFFERENT wow64\d3d12\amdgpu_wddm_d3d1232.dll *')) {throw 'Expected detection'}
