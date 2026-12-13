@@ -1,5 +1,7 @@
 # NAGI BC-250 · Lineage II High Five · 39v5 · тест №41
 
+[Завантажити NAGI-39v5-L2-B41-Present.zip](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49096749553/artifacts/16669261172) · [перевірка й пакування](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49096749553). Експериментальна версія. Успішність у грі ще не підтверджена. GitHub може вимагати вхід. SHA256 архіву `dfe661ffe13fdfd95bee5b5c3caba12bec7ff3826bbdb4ef96731fed726e7b73`.
+
 ## №41 Present · графічна версія
 
 [Інструкція та відкат](tools/present41/README.txt) · [код інсталятора](tools/present41/Setup.cs) · [третій патч](https://github.com/vstus7395-afk/nagi-bc250-driver/blob/8b504183983913c9ec4a2e864cf410700248f903/patches/L2-39v5-present.patch). Потрібна встановлена **0.7.216.117-tester.39v5**. Пакет змінює одну системну x86 DLL. Її використовують усі 32-бітні D3D12-програми. Умову для Blt застосовано тільки до процесів з іменем L2.exe. DLL та інсталятор непідписані. Windows може їх відхилити. Можливі нові збої. Перевірки гри на обладнанні немає.
