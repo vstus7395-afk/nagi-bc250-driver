@@ -47,6 +47,13 @@ int test(){
  blob.Surface.Size=1136640;backing=1138688;
  if((attempt()==0)!=((mask&8)!=0))return 113;
  backing+=4096;if(!attempt())return 114;
+ // BC250(6), events 326-327. The log did not report whether the bare record had 32 or 48 bytes.
+ blob.Surface.Width=1296;blob.Surface.Height=834;blob.Surface.Pitch=pitch=5376;
+ blob.Surface.Size=4494336;backing=4497408;
+ if((attempt()==0)!=((mask&8)!=0))return 130;
+ first.PrivateDriverDataSize=32;if((attempt()==0)!=((mask&8)!=0))return 131;
+ first.PrivateDriverDataSize=48;
+ backing+=4096;if(!attempt())return 132;
  blob.Surface.Width=1383;blob.Surface.Height=836;blob.Surface.Pitch=pitch=5632;
  blob.Surface.Size=4708352;backing=4710400;
  if((attempt()==0)!=((mask&8)!=0))return 115;
@@ -63,4 +70,9 @@ int test(){
  fail=0;
  return fault ? fault : mask;
 }
-extern "C" void _start(){int r=test();asm volatile("int $0x80"::"a"(1),"b"(r));}
+extern "C" void _start(){
+ int r=test();
+#ifdef BUILD41
+ if(r==31){int b=test_blt();if(b)r=b;}
+#endif
+ asm volatile("int $0x80"::"a"(1),"b"(r));}
