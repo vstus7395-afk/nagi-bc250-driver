@@ -1,0 +1,34 @@
+name: BC250 verified recovery
+on:
+  push:
+    branches: [port/l2-39v5]
+    paths: [.github/workflows/l2-recovery.yml, 'tools/recover/**']
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify recovery paths in an isolated folder
+        shell: cmd
+        run: |
+          set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          set "OPTS=/nologo /codepage:65001 /platform:x64 /r:System.Windows.Forms.dll /r:System.Drawing.dll"
+          "%CSC%" %OPTS% /define:TEST /out:test.exe tools\recover\Recover.cs || exit /b 1
+          test.exe || exit /b 1
+          mkdir package
+          "%CSC%" %OPTS% /target:winexe /win32manifest:tools\r2\admin.manifest /out:package\RESTORE-39v5.exe tools\recover\Recover.cs || exit /b 1
+      - shell: pwsh
+        run: |
+          Copy-Item tools/recover/README.txt,tools/recover/Recover.cs,tools/r2/admin.manifest package
+          cd package
+          $lines=Get-ChildItem -File | ForEach-Object { (Get-FileHash $_.FullName).Hash + '  ' + $_.Name }
+          $lines | Set-Content -Encoding ascii SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          path: package/
+          name: BC250-Restore-39v5
+          if-no-files-found: error
