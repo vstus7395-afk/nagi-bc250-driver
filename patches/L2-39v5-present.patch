@@ -95,7 +95,7 @@ diff --git a/driver/umd/d3d12/native-tables.cpp b/driver/umd/d3d12/native-tables
 +        while(n<8 && !notes.compare_exchange_weak(n,n+1,std::memory_order_relaxed)){}
 +        if(n<8){
 +            char line[256];
-+            sprintf_s(line,sizeof(line),"L2-PRESENT flags=%x stage=%u hr=%08lx direct_blt_bypassed=%u added_gpu_work=%u source=%u separate_context=%u\\n",
++            sprintf_s(line,sizeof(line),"L2-PRESENT flags=%x stage=%u hr=%08lx direct_blt_bypassed=%u added_gpu_work=%u source=%u separate_context=%u\n",
 +                args->Flags.Value,stage,static_cast<unsigned long>(hr),unsigned(from.direct_blt_bypassed),
 +                unsigned(from.added_gpu_work),unsigned(from.source!=0),
 +                unsigned(call.present_context!=nullptr && call.present_context!=queue_context));
