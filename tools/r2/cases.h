@@ -4,7 +4,19 @@ int test(){
  DeviceContext c{};Handle h{&c};BC250_GDI_PRIVATE blob{{0x4137424C,1,256,254,1024,21,262144},0x31494447,1,0,0};
  D3DDDI_OPENALLOCATIONINFO first{1,48,&blob};
  D3D12DDIARG_OPENHEAP_0003 a{1,0,nullptr,&first};
- auto attempt=[&](){return open_heap_and_resource(&c,&a,h,{}, {},h);};
+ HeapRecord heap{}; ResourceRecord image{};Handle H{&heap},R{&image};
+ int fault=0;
+ auto attempt=[&](){
+  int hr=open_heap_and_resource(&c,&a,H,{}, {},R);
+  if(hr==0){
+   D3DKMT_HANDLE dst=0,src=0;
+   if(present_destination_allocation(&c,R,&dst)!=S_OK || dst!=first.hAllocation || !present_allocation(&c,R,&src) ||
+     image.linear_size!=backing || image.linear_row_pitch!=pitch || c.live.n!=2 || imports!=1)fault=121;
+   destroy_heap_and_resource(&c,H,R);
+  }
+  if(imports || c.live.n || c.errors || heapobj.refs || bad || storage.refs)fault=122;
+  return hr;
+ };
  int mask=0;
  if(!attempt()) mask|=1;
  a.pPrivateDriverData=&c;if(!attempt())mask|=2;
@@ -43,6 +55,12 @@ int test(){
  blob.Reserved=1;if(!attempt())return 118;blob.Reserved=0;
  blob.Surface.Magic=0;if(!attempt())return 119;blob.Surface.Magic=0x4137424C;
  blob.Surface.Width=0;if(!attempt())return 120;
- return mask;
+ blob.Surface.Width=1383;blob.Surface.Size=backing;
+ if(mask&1)for(fail=1;fail<=5;fail++){
+    int before=adopts;
+    if(!attempt() || adopts!=before+1)return 123+fail;
+ }
+ fail=0;
+ return fault ? fault : mask;
 }
 extern "C" void _start(){int r=test();asm volatile("int $0x80"::"a"(1),"b"(r));}

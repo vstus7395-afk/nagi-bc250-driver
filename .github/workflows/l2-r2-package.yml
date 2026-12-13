@@ -1,0 +1,57 @@
+name: Package NAGI L2 R2
+on:
+  push:
+    branches: [port/l2-39v5]
+    paths: [.github/workflows/l2-r2-package.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49045221303
+          name: L2-39v5-R2-x86
+          path: built
+      - name: Pin R2 binary, compile the x64 installer and test recovery
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = 'built\amdgpu_wddm_d3d12.dll'
+          $sha = 'ec256600b0654c20d62a306a7274502c547b58b43d6c328966b5d782c4b98e4a'
+          if ((Get-FileHash $dll -Algorithm SHA256).Hash -ne $sha) { throw 'Unexpected UMD' }
+          if ((git rev-parse HEAD:patches/L2-39v5.patch) -ne '958a9583ecec172ce78823c724b8ac2c16d6a52e') { throw 'Source mismatch' }
+          New-Item -ItemType Directory package\payload,package\tools,package\patches | Out-Null
+          Copy-Item $dll package\payload\amdgpu_wddm_d3d1232.dll
+          Copy-Item README.md,CHANGELOG.md,docs,upstream-39v5 package -Recurse
+          Copy-Item tools\r2,tools\test-descriptor-port.py package\tools -Recurse
+          Copy-Item patches\L2-39v5.patch,patches\R2-harness-diagnostics.patch package\patches
+          $src = (Resolve-Path package\tools\r2\Setup.cs).Path
+          $text = [IO.File]::ReadAllText($src).Replace('__R2_SHA__',$sha)
+          if (!$text.Contains($sha)) { throw 'Unpinned installer' }
+          [IO.File]::WriteAllText($src,$text)
+          $compiler = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $compiler /nologo /platform:x64 /define:TEST /out:runner.exe $src
+          if ($LASTEXITCODE) { throw 'test compile failed' }
+          .\runner.exe
+          if ($LASTEXITCODE) { throw 'test failed' }
+          & $compiler /nologo /platform:x64 /win32manifest:tools\r2\admin.manifest /out:package\INSTALL-R2.exe $src
+          if ($LASTEXITCODE) { throw 'setup compile failed' }
+          Set-Location package
+          $lines = Get-ChildItem -Recurse -File | Sort-Object FullName | ForEach-Object {
+            (Get-FileHash $_.FullName -Algorithm SHA256).Hash + '  ' + $_.FullName.Substring($pwd.Path.Length+1)
+          }
+          $lines | Set-Content -Encoding Ascii SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NAGI-39v5-L2-R2
+          path: package/
+          if-no-files-found: error

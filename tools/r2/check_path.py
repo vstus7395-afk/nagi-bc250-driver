@@ -1,6 +1,6 @@
 """Linux offline test, needs git, g++, pip install lief unicorn.
 python3 tools/r2/check_path.py /path/to/amdgpu-wddm-with-both-revisions
-Uses extracted production code through the adoption boundary. No driver or GPU is loaded.
+Uses extracted production code for dispatch, open, present allocation lookup and destroy. No driver or GPU is loaded.
 """
 import sys, subprocess as sp, tempfile, pathlib, hashlib, json
 from unicorn import Uc,UC_ARCH_X86,UC_MODE_32,UC_HOOK_INTR
@@ -34,8 +34,9 @@ def test(label,sha,patch,want):
         entry=fun(s,'HRESULT APIENTRY open_heap_and_resource(')
         entry=entry[:entry.index('    if (SUCCEEDED(hr)) return hr;')]+'    return hr;\n}\n'
         op=fun(s,'HRESULT open_shared_surface(')
-        op=op[:op.index('    *why = "adopt";')]+'    return 0;\n}\n'
-        (root/'test.cpp').write_text(prefix+op+entry+(P(__file__).parent/'cases.h').read_text())
+        model=(P(__file__).parent/'lifetime.h').read_text()
+        tail=''.join(fun(s,marker) for marker in ['HRESULT linear_surface_allocation(', 'HRESULT present_allocation(', 'HRESULT present_destination_allocation(', 'void APIENTRY destroy_heap_and_resource('])
+        (root/'test.cpp').write_text(prefix+model+op+entry+tail+(P(__file__).parent/'cases.h').read_text())
         sp.run(['g++','-m32','-march=i686','-std=c++17','-ffreestanding','-fno-pie','-no-pie','-nostdlib','test.cpp','-o','check'],cwd=tmp,check=True)
         exe=lief.parse(str(root/'check'))
         u=Uc(UC_ARCH_X86,UC_MODE_32)

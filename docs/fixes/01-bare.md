@@ -28,6 +28,6 @@ Bc250SharedSurfaceDecodeBareAllocation, open_shared_surface, open_heap_and_resou
 
 Надто широкий допуск підмінив би формат або довжину буфера.
 
-## Рішення для 39v5
+## Рішення для 39v5 R2
 
-Використано штатні 7307167cf і 651d2606e від tester.39. Нова функція Bc250SharedSurfaceDecodeBareWhy повертає причину відмови.
+У R1 використано штатні 7307167cf і 651d2606e. Вікно на ПК користувача не запрацювало. port/l2-39v5, 20560d513da266cad4dea146593910d25dd422a8 повертає виклик Bc250SharedSurfaceDecodeBareAllocation із 54179629d2d482a83d07947fac8b98a7c1a309ae. Текст функції ідентичний BUILD27. [Підстави і перевірки](../R2/PORT.md).

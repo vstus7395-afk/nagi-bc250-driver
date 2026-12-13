@@ -28,6 +28,6 @@ Install-Bd253File, Restore-Bd253File, Copy-Bd253File
 
 Блокування завантаженої DLL, конфлікт із перевіркою цілісності пакета.
 
-## Рішення для 39v5
+## Рішення для 39v5 R2
 
-Для тестового UMD окремий відкат. Основне встановлення не змінює DriverStore.
+port/l2-39v5, 7ee845f250dc9099f203d8d1dc6a6e6ee4159209. tools/r2/Setup.cs та admin.manifest. Target, Peers, Change, Copy, FindBackup, Inspect. Верифікований запис однієї DLL у DriverStore після вибору 1. Дві окремі дії відкату 2 та 3. Перевірка у тимчасовому каталозі Windows пройшла. [Інструкція та ризики](../../README.md).
