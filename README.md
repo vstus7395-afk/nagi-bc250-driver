@@ -1,5 +1,9 @@
 # NAGI BC-250 · Lineage II High Five · 39v5 R2
 
+[**Завантажити NAGI-39v5-L2-R2.zip**](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49046694570/artifacts/16647890697) · [Пакування](https://github.com/vstus7395-afk/nagi-bc250-driver/actions/runs/49046694570) · 1 352 613 байтів. GitHub може вимагати вхід, термін зберігання артефактів обмежений.
+
+SHA256 ZIP `9372ad8735a65ba8aa6593db902562468b9abb77dc55c00e92cd93eb3b7ef684`
+
 **SHA256 DLL R2** `ec256600b0654c20d62a306a7274502c547b58b43d6c328966b5d782c4b98e4a`
 
 **Для встановленого NAGI 0.7.216.117-tester.39v5, Windows 11 x64, клієнт L2 x86 через D3D9On12.** У ZIP один оновлений модуль драйвера WoW64. Він замінює штатний x86 D3D12 UMD або попередній R1. Решта компонентів залишаються від 39v5. Виправлення перевірене в грі на tester.37. Відображення кадру на R2 ще не підтверджено.
