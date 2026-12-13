@@ -1,7 +1,7 @@
-name: BC250 L2 39v5 R2 x86
+name: BC250 L2 39v5 consolidated x86
 on:
   push:
-    branches: [port/l2-39v5]
+    branches: [port/l2-39v5-consolidated]
     paths: [patches/L2-39v5.patch, .github/workflows/bd253-umd-x86.yml]
   workflow_dispatch:
 
@@ -184,8 +184,15 @@ jobs:
           & $dumpbin.FullName /headers $dll | Select-String -Pattern 'machine|14C|8664'
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the built UMD DLL' }
 
+      - name: Write checksum
+        shell: pwsh
+        run: |
+          $dll = 'out/d3d12-umd-x86/amdgpu_wddm_d3d12.dll'
+          (Get-FileHash -Algorithm SHA256 $dll).Hash | Set-Content 'out/d3d12-umd-x86/SHA256.txt'
       - uses: actions/upload-artifact@v4
         with:
-          name: L2-39v5-R2-x86
-          path: out/d3d12-umd-x86/amdgpu_wddm_d3d12.dll
+          name: L2-39v5-consolidated-x86
+          path: |
+            out/d3d12-umd-x86/amdgpu_wddm_d3d12.dll
+            out/d3d12-umd-x86/SHA256.txt
           if-no-files-found: error
