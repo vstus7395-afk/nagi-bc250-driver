@@ -1,8 +1,8 @@
-name: BC250 L2 39v5 consolidated x86
+name: BC250 L2 39v5 Present candidate x86
 on:
   push:
     branches: [port/l2-39v5-consolidated]
-    paths: [patches/L2-39v5.patch, patches/L2-39v5-extra.patch, 'tools/consolidated/**', .github/workflows/bd253-umd-x86.yml]
+    paths: [patches/L2-39v5.patch, patches/L2-39v5-extra.patch, patches/L2-39v5-present.patch, 'tools/consolidated/**', .github/workflows/bd253-umd-x86.yml]
   workflow_dispatch:
 
 permissions:
@@ -63,10 +63,10 @@ jobs:
           path: Vulkan-Headers
           persist-credentials: false
 
-      - name: Verify and apply both L2 patches
+      - name: Verify and apply all three L2 patches
         shell: pwsh
         run: |
-          foreach ($patch in @('L2-39v5.patch','L2-39v5-extra.patch')) {
+          foreach ($patch in @('L2-39v5.patch','L2-39v5-extra.patch','L2-39v5-present.patch')) {
             git -C upstream apply --check --ignore-space-change "../patches/$patch"
             if ($LASTEXITCODE -ne 0) { throw "Patch check failed: $patch" }
             git -C upstream apply --ignore-space-change "../patches/$patch"
@@ -230,7 +230,7 @@ jobs:
             $stream.Position = $offset
             if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x14c) { throw 'Not an x86 PE DLL' }
           } finally { $reader.Dispose() }
-          $pkg = Join-Path $env:GITHUB_WORKSPACE 'out/L2-39v5-consolidated-install-x86'
+          $pkg = Join-Path $env:GITHUB_WORKSPACE 'out/L2-39v5-present-candidate-install-x86'
           $payload = Join-Path $pkg 'payload'
           New-Item -ItemType Directory -Force $payload | Out-Null
           $installedName = 'amdgpu_wddm_d3d1232.dll'
@@ -248,11 +248,12 @@ jobs:
           & $csc /nologo /platform:x64 "/win32manifest:tools/consolidated/admin.manifest" "/out:$exe" $generated
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)) { throw 'Installer build failed' }
           Copy-Item README-L2-39v5.md (Join-Path $pkg 'README.md')
+          Copy-Item docs/39v5-black-window-followup.md (Join-Path $pkg 'PRESENT-ANALYSIS.md')
           Copy-Item tools/consolidated/set-bc250-heap-limit.ps1 $pkg
           @("Overlay commit: $env:GITHUB_SHA","Upstream: 06ed42694ed640df2e4ab6edec6438e5b79edc15","Workflow run: $env:GITHUB_RUN_ID","Candidate SHA256: $hash","Status: CI candidate; real BC250 runtime not tested") | Set-Content -LiteralPath (Join-Path $pkg 'BUILD.txt')
           Get-ChildItem $pkg -File -Recurse | Select-Object FullName,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: L2-39v5-consolidated-install-x86
-          path: out/L2-39v5-consolidated-install-x86/
+          name: L2-39v5-present-candidate-install-x86
+          path: out/L2-39v5-present-candidate-install-x86/
           if-no-files-found: error
