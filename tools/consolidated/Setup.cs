@@ -14,7 +14,7 @@ static class Setup {
     const string R1="1a5442a5531c473454e7ad1c5f00c255d06b294c1bc29e20ee573e43ee93377a";
     const string Stock="ad1e71c9ebd67e9e66551cb23af69ea3a9cabde906f77da65e199f775aa14efa";
     static readonly string Desktop=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-    static readonly string Root=Path.Combine(Desktop,"BC250-39v5-Candidate-backups");
+    static readonly string Root=Path.Combine(Desktop,"BC250-39v5-consolidated-backups");
     static string Hash(string f) {
         using(var s=File.OpenRead(f)) using(var a=SHA256.Create())
             return BitConverter.ToString(a.ComputeHash(s)).Replace("-","").ToLowerInvariant();
@@ -147,6 +147,7 @@ static class Setup {
             source=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"payload",Name);want=Candidate;
         }else{
             source=FindBackup(Root,d,key=='3');
+            if(key=='3' && source==null)source=FindBackup(Path.Combine(Desktop,"BC250-39v5-R2-backups"),d,true);
             if(key=='3' && source==null)source=FindBackup(Path.Combine(Desktop,"BC250-39v5-UMD-backups"),d,true);
             Need(source!=null,"No matching backup. Nothing changed.");
             want=Hash(source);Need(key=='2' ? want!=Candidate : want==Stock,"Invalid backup.");
