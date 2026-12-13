@@ -1,0 +1,75 @@
+name: Verify L2 Present 41 installer and build pinned GUI package
+on:
+  push:
+    branches: [port/l2-39v5]
+    paths: [.github/workflows/l2-present41.yml, 'tools/present41/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise GUI installer logic in temporary files and compile both variants
+        shell: cmd
+        run: |
+          set "CSC=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          set "OPTS=/nologo /codepage:65001 /platform:x64 /r:System.Windows.Forms.dll /r:System.Drawing.dll"
+          "%CSC%" %OPTS% /define:TEST /out:test.exe tools\present41\Setup.cs || exit /b 1
+          test.exe || exit /b 1
+          "%CSC%" %OPTS% /target:winexe /win32manifest:tools\r2\admin.manifest /out:compile-check.exe tools\present41\Setup.cs || exit /b 1
+      - name: Obtain exact driver artifact
+        if: hashFiles('tools/present41/driver.sha256') != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49095503058
+          name: L2-39v5-present-candidate-install-x86
+          path: original
+      - name: Obtain exact overlay source
+        if: hashFiles('tools/present41/driver.sha256') != ''
+        uses: actions/checkout@v4
+        with:
+          ref: 8b504183983913c9ec4a2e864cf410700248f903
+          path: overlay41
+          persist-credentials: false
+          sparse-checkout: |
+            patches
+      - name: Bind the GUI to the expected PE, include patches and checksums
+        if: hashFiles('tools/present41/driver.sha256') != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $sha=(Get-Content tools/present41/driver.sha256 -Raw).Trim()
+          $dll='original/payload/amdgpu_wddm_d3d1232.dll'
+          if ($sha -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash $dll).Hash -ne $sha) { throw 'Unexpected DLL' }
+          if (!(Select-String -Quiet -SimpleMatch '8b504183983913c9ec4a2e864cf410700248f903' original/BUILD.txt)) { throw 'Build identity' }
+          $pe=[IO.File]::ReadAllBytes((Resolve-Path $dll))
+          if ([BitConverter]::ToUInt16($pe,[BitConverter]::ToInt32($pe,0x3c)+4) -ne 0x14c) { throw 'Wrong architecture' }
+          New-Item -ItemType Directory package/payload,package/source | Out-Null
+          Copy-Item $dll package/payload
+          Copy-Item tools/present41/README.txt,original/BUILD.txt package/
+          Copy-Item tools/r2/admin.manifest,docs/fixes/12-window-present.md package/source
+          Copy-Item overlay41/patches/L2-39v5.patch,overlay41/patches/L2-39v5-extra.patch,overlay41/patches/L2-39v5-present.patch package/source
+          $code=[IO.File]::ReadAllText((Resolve-Path 'tools/present41/Setup.cs'))
+          if ([regex]::Matches($code,'__SHA41__').Count -ne 1) { throw 'Hash pin' }
+          [IO.File]::WriteAllText("$pwd/package/source/Setup.cs",$code.Replace('__SHA41__',$sha))
+          $csc="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /codepage:65001 /platform:x64 /r:System.Windows.Forms.dll /r:System.Drawing.dll /target:winexe /win32manifest:tools\r2\admin.manifest /out:package\BC250-41.exe package\source\Setup.cs
+          if ($LASTEXITCODE) { throw 'Failed to compile pinned GUI' }
+          "Installer $env:GITHUB_SHA" | Add-Content package/BUILD.txt -Encoding ascii
+          Set-Location package
+          $lines=Get-ChildItem -Recurse -File | Sort-Object FullName | ForEach-Object {
+            (Get-FileHash $_.FullName).Hash+'  '+$_.FullName.Substring($pwd.Path.Length+1).Replace('\','/')
+          }
+          $lines | Set-Content -Encoding ascii SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: hashFiles('tools/present41/driver.sha256') != ''
+        with:
+          name: NAGI-39v5-L2-B41-Present
+          path: package/
+          if-no-files-found: error
