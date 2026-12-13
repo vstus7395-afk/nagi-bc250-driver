@@ -19,7 +19,12 @@ jobs:
           mkdir package
           cl /nologo /EHsc /std:c++17 /utf-8 /MT /O2 /W4 /Fe:package\CHECK-L2.exe tools\rtcheck\check.cpp d3d9.lib bcrypt.lib user32.lib advapi32.lib /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT || exit /b 1
           dumpbin /headers package\CHECK-L2.exe | findstr /i "14C machine" || exit /b 1
-          start /wait "" package\CHECK-L2.exe --self-test || exit /b 1
+      - name: Verify x86 SHA256 and status decoder without a display
+        shell: pwsh
+        run: |
+          $child=Start-Process -FilePath (Resolve-Path package/CHECK-L2.exe).Path -ArgumentList '--self-test' -PassThru
+          if (-not $child.WaitForExit(15000)) { $child.Kill(); throw 'Offline self-test timed out' }
+          if ($child.ExitCode -ne 0) { throw "Offline self-test failed $($child.ExitCode)" }
       - shell: pwsh
         run: |
           Copy-Item tools/rtcheck/README.txt,tools/rtcheck/check.cpp package

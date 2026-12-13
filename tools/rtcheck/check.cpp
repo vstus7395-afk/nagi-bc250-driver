@@ -186,7 +186,7 @@ void run(HWND w){
 int WINAPI wWinMain(HINSTANCE hi,HINSTANCE,LPWSTR cmd,int){
     wchar_t path[4096]={};
     if(!GetModuleFileNameW(nullptr,path,4096))return 1;
-    if(wcscmp(cmd,L"--self-test")==0){
+    if(wcsncmp(cmd,L"--self-test",11)==0){
         auto s=hashFile(path);
         return s.size()==64 && !strcmp(result(D3DERR_INVALIDCALL),"INVALIDCALL") &&
          !strcmp(identify("ad1e71c9ebd67e9e66551cb23af69ea3a9cabde906f77da65e199f775aa14efa"),"39v5 stock")?0:1;
